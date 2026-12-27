@@ -70,7 +70,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     };
     const timeout = payload.action === "workspace" ? 24 * 60_000
       : payload.action === "reply" && payload.path ? 300_000
-      : payload.action === "reply" || payload.action === "resume" || (payload.action === "admin-dm" && payload.preview) ? 150_000 : REQUEST_TIMEOUT_MS;
+      : payload.action === "reply" || payload.action === "manage" || payload.action === "resume" || (payload.action === "admin-dm" && payload.preview) ? 150_000 : REQUEST_TIMEOUT_MS;
     const timer = setTimeout(cancel, timeout);
     requests.set(id, (response) => {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
@@ -172,6 +172,23 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       signal?.throwIfAborted();
       if (!forwardReply || !deliveryId) throw new Error("工作区工具仅可用于当前飞书消息。");
       const response = await request({ action: "workspace", deliveryId, args, userScopes }, signal);
+      if (!response.ok) throw new Error(response.text);
+      return { content: [{ type: "text", text: response.text }], details: {} };
+    },
+  });
+  if (socketPath) pi.registerTool({
+    name: "lark_manage",
+    label: "Lark Bot Settings",
+    description: "Change this project's future Lark push destination or bot access, not a one-off send or task update. Only for a direct, unambiguous admin request, never discussion, quotes or hypothetical changes. User = one real mention or open_id in this message; group = this entire group. Wait for the sender's confirmation and report the result.",
+    promptSnippet: "Set or stop future Lark notifications here; grant or revoke bot access",
+    promptGuidelines: ["For Lark bot access or push settings use lark_manage, never a verbal promise or file edit. Ask if the change or scope is unclear."],
+    parameters: Type.Object({
+      operation: Type.String({ enum: ["set-here", "stop-here", "allow-user", "deny-user", "allow-group", "deny-group"] }),
+    }, { additionalProperties: false }),
+    execute: async (_id, { operation }, signal) => {
+      signal?.throwIfAborted();
+      if (!forwardReply || !deliveryId) throw new Error("仅可处理当前飞书消息。");
+      const response = await request({ action: "manage", deliveryId, operation }, signal);
       if (!response.ok) throw new Error(response.text);
       return { content: [{ type: "text", text: response.text }], details: {} };
     },

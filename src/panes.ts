@@ -34,6 +34,11 @@ export interface HerdrWorkersOptions {
 /** A worker may only ask for these; it never supplies a chat ID of its own. */
 function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined {
   const senderId = sender?.userId;
+  if (message.action === "manage" && sender?.management && typeof message.operation === "string") {
+    const { management, userId, chatId } = sender;
+    delete sender.management;
+    return { action: "manage", operation: message.operation, senderId: userId, chatId, management };
+  }
   if (message.action === "admin-dm") {
     const { preview } = message;
     if (!senderId || sender?.chatType !== "p2p" ||
@@ -153,7 +158,7 @@ class PaneWorker implements ConversationWorker {
     this.startTask = Promise.all([this.resources, ready]).then(() => {
       if (this.closed) throw new Error("Pi worker closed during startup");
       // The worker can report ready before herdr acknowledges the launch.
-      if (this.paneId) void nameAgent(this.paneId, this.name).then((held) => { this.named = held; });
+      if (this.paneId) void nameAgent(this.paneId, this.name, this.abort.signal).then((held) => { this.named = held; });
     }).catch(async (error) => { await this.close(); throw error; }).finally(() => {
       clearTimeout(timer); this.rejectReady = undefined;
     });
@@ -275,7 +280,8 @@ class PaneWorker implements ConversationWorker {
       await new Promise<void>((resolve, reject) => {
         this.deliveries.set(id, { resolve, reject });
         timer = setTimeout(() => reject(new Error("Pi worker handoff timed out; delivery is uncertain, not retried")), 10_000);
-        this.socket!.write(`${JSON.stringify({ ...payload, id, previous })}\n`, (error) => {
+        const origin = sender && { userId: sender.userId, chatId: sender.chatId, chatType: sender.chatType };
+        this.socket!.write(`${JSON.stringify({ ...payload, sender: origin, id, previous })}\n`, (error) => {
           if (error) reject(new Error("Pi worker handoff failed; delivery is uncertain, not retried"));
         });
       });
@@ -335,6 +341,8 @@ class PaneWorker implements ConversationWorker {
         const sender = this.senders.get(message.deliveryId);
         if (!sender?.repliesStopped || message.action === "workspace") request = parseRequest(message, sender);
       }
+      if (!request && message.action === "manage")
+        response = { ok: false, text: "请由管理员在原聊天单独发送新的纯文本请求。" };
       if (request && this.options.onRequest) response = await this.options.onRequest(this.userId, request,
         AbortSignal.any([controller.signal, this.abort.signal]));
     } catch { response = { ok: false, text: "控制端处理请求失败。" }; }

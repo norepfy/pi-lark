@@ -92,12 +92,14 @@ export async function createSurface(name: string, command: string[], signal?: Ab
  * it holds the name. herdr may detect the agent a moment after the worker is ready, so this
  * retries; a name held by another agent is not retried.
  */
-export async function nameAgent(pane: string, name: string, attempts = 10): Promise<boolean> {
-  for (let i = 0; i < attempts; i++) {
-    try { await herdr(["agent", "rename", pane, name]); return true; }
-    catch (error) {
-      if (String((error as Error).message).includes("agent_name_taken")) return false;
-      await new Promise((done) => setTimeout(done, 1000).unref());
+export async function nameAgent(pane: string, name: string, signal: AbortSignal): Promise<boolean> {
+  for (let i = 0; i < 10; i++) {
+    try {
+      if (i) await delay(1000, undefined, { signal, ref: false });
+      await herdr(["agent", "rename", pane, name], { signal });
+      return true;
+    } catch (error) {
+      if (signal.aborted || String((error as Error).message).includes("agent_name_taken")) return false;
     }
   }
   return false;

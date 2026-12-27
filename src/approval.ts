@@ -7,6 +7,7 @@ type Decision = "confirm" | "cancel" | "expired" | "aborted";
 interface Approval {
   chat: string;
   sender: string;
+  replyTo?: string;
   title: string;
   details: string;
   button: string;
@@ -49,7 +50,7 @@ export class ApprovalCards {
     if (!transport.sendCard) throw new WorkspaceError("当前聊天无法发送确认卡片，未执行。");
     signal.throwIfAborted();
     const id = randomUUID();
-    const message = await transport.sendCard(request.chat, card(request, "仅发起人可确认，2 分钟内有效。", id))
+    const message = await transport.sendCard(request.chat, card(request, "仅发起人可确认，2 分钟内有效。", id), request.replyTo)
       .catch(() => { throw new WorkspaceError("确认卡片发送失败，未执行。"); });
     if (!message) throw new WorkspaceError("未收到确认卡片 ID，未执行。");
     let status = "已中断，未执行。";

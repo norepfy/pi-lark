@@ -8,8 +8,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { CardUpdateRateLimit } from "./types.ts";
 import { isMissing, readConfigSnapshot, readPrivateJson, updateConfig, writePrivateJson } from "./storage.ts";
 import { parseBuiltin, matchConfiguredCommand, hasContext, type BotCommand, type ConfiguredCommandMatch } from "./commands.ts";
-import { parseManagement, type ManagementIntent } from "./management.ts";
-import { MAX_PROMPT_BYTES, checkReply, configuredPushTarget, type ChatReply, conversationKey, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
+import { describeChange, parseManagement, resolveChange, type ManagementChange, type ManagementIntent } from "./management.ts";
+import { MAX_PROMPT_BYTES, checkReply, configuredPushTarget, type ChatReply, conversationKey, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type Sender, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
 
 /** Where a full part may end: after a blank line, else a line break, else a sentence end, if that is in its second half. */
@@ -269,7 +269,7 @@ export class BotController {
   private pendingBatch?: IncomingMessage[];
   private readonly workspace: Workspace;
   private readonly approvals = new ApprovalCards();
-  private readonly senderCalls = new Map<AbortController, { key: string; senderId: string; groupId?: string; adminDM: boolean }>();
+  private readonly senderCalls = new Map<AbortController, { key: string; senderId: string; groupId?: string; requiresAdmin: boolean }>();
   private readonly channels = new Map<string, Channel>();
   private get pushTarget(): PushTarget | undefined {
     return configuredPushTarget(this.options.config);
@@ -355,8 +355,8 @@ export class BotController {
         this.channels.delete(key);
       }
     }
-    for (const [call, { senderId, groupId, adminDM }] of this.senderCalls)
-      if (changed || (adminDM && senderId !== config.adminId) || !this.isAllowed(senderId, groupId, config)) call.abort();
+    for (const [call, { senderId, groupId, requiresAdmin }] of this.senderCalls)
+      if (changed || (requiresAdmin && senderId !== config.adminId) || !this.isAllowed(senderId, groupId, config)) call.abort();
     for (const id of [previous.adminId, ...previous.allowlist])
       if (id && !this.isAllowed(id, undefined, config)) this.workspace.forget(id);
     this.options.config = config;
@@ -483,9 +483,11 @@ export class BotController {
       remember(this.seen, message.id);
       if (!this.active) { this.undelivered?.push(message); return; }
       const key = conversationKey(message);
-      // Management is bound to the original event, never a shared worker or model call.
-      const intent = parseManagement(message);
+      // Only direct text is eligible, whether explicit or interpreted in the ordinary Pi turn.
+      const plain = message.managementText && !hasContext(message) && !message.mergedForward && !message.unsupported;
+      const intent = plain && parseManagement(message);
       if (intent) { await this.manage(message, intent); return; }
+      const management = plain && message.userId === this.options.config.adminId ? message : undefined;
       const botCommand = parseBuiltin(message.text);
       const configuredCommand = botCommand ? undefined : matchConfiguredCommand(message, this.options.config.commands);
       const stops = this.users.get(key)?.stops ?? 0;
@@ -509,10 +511,10 @@ export class BotController {
               `命令 /${configuredCommand.name} 的配置已变化或已删除，未执行旧任务。`, message.id);
             return;
           }
-          await this.executeConfiguredCommand(message, key, current);
+          await this.executeConfiguredCommand(message, key, current, groupId);
           return;
         }
-        await this.execute(message, stops);
+        await this.execute(message, stops, management);
       };
       // Interrupts must bypass the FIFO and its capacity limit, but not authorization.
       if (botCommand?.name === "stop") { await run(); return; }
@@ -554,7 +556,7 @@ export class BotController {
   }
 
   private async manage(message: IncomingMessage, intent: ManagementIntent): Promise<void> {
-    const { config, stateDir } = this.options;
+    const { config } = this.options;
     const reply = (text: string) => this.controlReply(message, text);
     if (message.userId !== config.adminId) {
       reply("只有管理员可以管理授权和推送目标。");
@@ -565,42 +567,51 @@ export class BotController {
       return;
     }
     if (intent.action === "target-status") { reply(this.describeTarget()); return; }
-    let notice = "";
-    try {
-      await updateConfig(stateDir, (current) => {
-        if (!this.active || current.appId !== config.appId || current.adminId !== message.userId)
-          throw new Error("管理员或应用配置已改变。");
-        switch (intent.action) {
-          case "set-target":
-            current.pushTarget = { version: 1, appId: current.appId, chatId: message.chatId,
-              chatType: message.chatType ?? "p2p", setBy: message.userId, setAt: new Date().toISOString() };
-            notice = "已将当前聊天设为项目的唯一推送目标。";
-            break;
-          case "clear-target":
-            current.pushTarget = null;
-            notice = "已清除推送目标。";
-            break;
-          case "allow": case "deny": {
-            const group = intent.scope === "group";
-            if (group && (message.chatType !== "group" || message.chatId !== intent.id)) throw new Error("群聊不匹配。");
-            if (!group && intent.id === current.adminId) { notice = "管理员身份不能通过聊天修改。"; break; }
-            const key = group ? "groups" : "allowlist";
-            const subjects = new Set(current[key]);
-            if (intent.action === "allow") subjects.add(intent.id); else subjects.delete(intent.id);
-            current[key] = [...subjects].sort();
-            notice = (intent.action === "allow" ? "已授权" : "已撤销授权：") + (group ? "本群（仅限群内 @机器人）" : intent.id) + "。";
-            break;
-          }
-        }
-      });
-      await this.syncConfig();
-    } catch (error) {
+    try { reply(await this.applyChange(message, intent)); }
+    catch (error) {
       this.onError(error);
       reply("未能确认配置更新，请在本机检查机器人状态。");
-      return;
     }
+  }
+
+  private async applyChange(message: IncomingMessage, intent: ManagementChange,
+    approval?: { signal: AbortSignal; target: PushTarget | null }): Promise<string> {
+    const { config, stateDir } = this.options;
+    let notice = "";
+    await updateConfig(stateDir, (current) => {
+      approval?.signal.throwIfAborted();
+      if (!this.active || current.appId !== config.appId || current.adminId !== message.userId)
+        throw new WorkspaceError("管理员或应用配置已改变，未执行。");
+      if (approval && !("scope" in intent) && JSON.stringify(current.pushTarget) !== JSON.stringify(approval.target))
+        throw new WorkspaceError("确认期间推送目标已变化，未执行。请核对后重新发起。");
+      switch (intent.action) {
+        case "set-target":
+          current.pushTarget = { version: 1, appId: current.appId, chatId: message.chatId,
+            chatType: message.chatType ?? "p2p", setBy: message.userId, setAt: new Date().toISOString() };
+          notice = "已将当前聊天设为项目的唯一推送目标。";
+          break;
+        case "clear-target":
+          current.pushTarget = null;
+          notice = "已清除推送目标。";
+          break;
+        case "allow": case "deny": {
+          const group = intent.scope === "group";
+          if (group && (message.chatType !== "group" || message.chatId !== intent.id)) throw new Error("群聊不匹配。");
+          if (!group && intent.id === current.adminId) { notice = "管理员身份不能通过聊天修改。"; break; }
+          const key = group ? "groups" : "allowlist";
+          const subjects = new Set(current[key]);
+          if (intent.action === "allow") subjects.add(intent.id); else subjects.delete(intent.id);
+          current[key] = [...subjects].sort();
+          notice = (intent.action === "allow" ? "已授权" : "已撤销授权：") + (group ? "本群（仅限群内 @机器人）" : intent.id) + "。";
+          if (intent.action === "deny" && !group && current.groups?.length)
+            notice += "仅移除个人授权，整群授权仍有效。";
+          break;
+        }
+      }
+    });
+    await this.syncConfig();
     this.options.onNotice?.(notice);
-    reply(notice);
+    return notice;
   }
 
   private disableReplies(key: string, bypassedQueue = false): void {
@@ -737,17 +748,18 @@ export class BotController {
     });
   }
 
-  /** A shared worker may send content, never change the destination or grants. */
+  /** A worker can propose a change, but cannot supply its origin or approve it. */
   async handleWorkerRequest(key: string, request: WorkerRequest, signal = new AbortController().signal): Promise<WorkerResponse> {
     if (!this.active) return { ok: false, text: "Lark 机器人当前未在监听。" };
-    if (request.action === "workspace" || request.action === "admin-dm") {
+    if (request.action === "workspace" || request.action === "admin-dm" || request.action === "manage") {
       const chat = this.channels.get(key)?.chatId, { config, transport } = this.options;
       const group = key.startsWith("group:");
       if (!chat || (group ? key !== "group:" + chat : key !== request.senderId))
         return { ok: false, text: "工作区身份与当前会话不匹配。" };
-      const adminDM = request.action === "admin-dm";
-      if (adminDM && (group || request.chatId !== chat || request.senderId !== config.adminId))
-        return { ok: false, text: "仅机器人管理员私聊可用。" };
+      const requiresAdmin = request.action !== "workspace";
+      if (requiresAdmin && (request.chatId !== chat || request.senderId !== config.adminId ||
+          (request.action === "admin-dm" && group)))
+        return { ok: false, text: "不符合管理员或聊天要求。" };
       const call = new AbortController();
       const groupId = group ? chat : undefined;
       const active = AbortSignal.any([signal, call.signal]);
@@ -756,13 +768,33 @@ export class BotController {
         active.throwIfAborted();
         const current = this.options.config;
         if (!this.active || this.channels.get(key)?.chatId !== chat || config.appSecret !== current.appSecret ||
-            config.brand !== current.brand || (adminDM && request.senderId !== current.adminId) || !this.isAllowed(request.senderId, groupId))
+            config.brand !== current.brand || (requiresAdmin && request.senderId !== current.adminId) || !this.isAllowed(request.senderId, groupId))
           throw new WorkspaceError("会话或权限已变化，请重新发起任务。");
       };
-      this.senderCalls.set(call, { key, senderId: request.senderId, groupId, adminDM });
+      this.senderCalls.set(call, { key, senderId: request.senderId, groupId, requiresAdmin });
       try {
-        if (!adminDM) return await this.workspace.run(config, transport, key, chat, request, check, active);
+        if (!requiresAdmin) return await this.workspace.run(config, transport, key, chat, request, check, active);
         await check();
+        if (request.action === "manage") {
+          const source = request.management;
+          const change = source && resolveChange(source, request.operation);
+          if (!source || !change || source.userId !== request.senderId || source.chatId !== chat || conversationKey(source) !== key)
+            throw new WorkspaceError("无法核对操作对象。请单独发送纯文本，指定当前聊天、整个本群或一位真实 @ 的用户。");
+          if ("scope" in change && change.id === request.senderId)
+            throw new WorkspaceError("管理员身份不能通过聊天修改。");
+          const target = this.options.config.pushTarget;
+          if (change.action === "clear-target" && this.pushTarget?.chatId !== chat)
+            throw new WorkspaceError("本聊天不是当前推送目标，未更改其他聊天。要关闭整个项目的推送，请单独发送「清除推送目标」。");
+          const text = await this.approvals.run(transport, {
+            chat, sender: request.senderId, replyTo: source.id, title: "确认修改机器人设置？",
+            details: describeChange(change, chat), button: "确认修改",
+          }, active, async () => {
+            await check();
+            const notice = await this.applyChange(source, change, { signal: active, target });
+            return { text: notice, status: notice };
+          });
+          return { ok: true, text };
+        }
         if (request.replyText !== undefined) {
           return await this.reply(key, { text: request.replyText }, active, request.senderId);
         } else if (request.preview !== undefined) {
@@ -864,7 +896,7 @@ export class BotController {
     return { ok: true, text: `已推送到${target.chatType === "group" ? "群聊" : "私聊"} ${target.chatId}。${notice}` };
   }
 
-  private async executeConfiguredCommand(message: IncomingMessage, key: string, match: ConfiguredCommandMatch): Promise<void> {
+  private async executeConfiguredCommand(message: IncomingMessage, key: string, match: ConfiguredCommandMatch, groupId?: string): Promise<void> {
     const label = `/${match.name}`;
     if (hasContext(message)) {
       await this.options.transport.send(message.chatId, `${label} 不接受引用或附件，未执行命令。`, message.id);
@@ -901,17 +933,20 @@ export class BotController {
       } as const)[result.failure];
       reply = `⚠️ 命令 ${label} 执行失败：${failure}`;
     }
+    const check = async () => {
+      await this.syncConfig();
+      if (!this.active || !this.isAllowed(message.userId, groupId))
+        throw new Error("聊天已停止或权限已变化。");
+    };
     try {
-      const parts = splitText(reply);
-      await this.options.transport.send(message.chatId, parts[0]!, message.id);
-      for (const part of parts.slice(1)) {
-        if (!this.active) return;
-        await this.options.transport.send(message.chatId, part);
+      for (const [index, part] of splitText(reply).entries()) {
+        await check();
+        await this.options.transport.send(message.chatId, part, index === 0 ? message.id : undefined, check);
       }
     } catch (error) { this.onError(error); }
   }
 
-  private async execute(original: IncomingMessage, stops: number): Promise<void> {
+  private async execute(original: IncomingMessage, stops: number, management?: IncomingMessage): Promise<void> {
     const { transport, workers } = this.options;
     const { id, userId, chatId, chatType = "p2p" } = original;
     const groupId = chatType === "group" ? chatId : undefined;
@@ -972,14 +1007,16 @@ export class BotController {
         this.channels.set(key, channel);
       }
       const output = channel.output;
+      const sender: Sender = { userId, chatType, chatId };
       if (this.users.get(key)?.stops === stops) {
+        if (management) sender.management = management;
         channel.lastUserId = userId;
         if (!channel.replies.has(userId)) channel.replies.set(userId, Symbol());
       }
       handoffStarted = true;
       await worker.run(request, (event) => {
         if (this.active) output.receive(event);
-      }, signal, { userId, chatType, chatId }, hasContext(original) || original.mergedForward || original.unsupported
+      }, signal, sender, hasContext(original) || original.mergedForward || original.unsupported
         ? "" : original.commandText ?? original.text);
       // Handoff is complete. Pi owns any model work and follow-up queue from here.
     } catch (error) {

@@ -105,6 +105,7 @@ export function checkReply({ text, path, name }: ChatReply): string | undefined 
 }
 
 export type WorkerRequest<Origin = { senderId: string; chatId?: string }> =
+  | ({ action: "manage"; operation: string; management?: IncomingMessage } & Origin)
   | ({ action: "admin-dm"; preview?: string; replyText?: string } & Origin)
   | ({ action: "workspace" } & WorkspaceCommand & Origin)
   | { action: "push"; text: string }
@@ -117,7 +118,10 @@ export type WorkerEvent =
   | { type: "text"; text: string }
   | { type: "done"; text: string; error?: boolean };
 
-export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType">;
+export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType"> & {
+  /** Controller-only evidence for a single proposal, never supplied by the worker. */
+  management?: IncomingMessage;
+};
 
 export interface ConversationWorker {
   isConnected?(): boolean;
