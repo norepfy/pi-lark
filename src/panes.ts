@@ -124,6 +124,8 @@ class PaneWorker implements ConversationWorker {
   private onEvent?: (event: WorkerEvent) => void;
   // Only a controller-issued delivery can identify a sender in a shared chat.
   private readonly senders = new Map<string, Sender & { repliesStopped?: boolean }>();
+  // Continuity is limited to consecutive plain inputs in the same authenticated DM.
+  private lastInput?: { chat: string; id: string };
   // A reply grant survives release of the initiating turn, not the pane.
   private readonly replies = new Map<string, { sender: Sender; until: number }>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
@@ -242,9 +244,10 @@ class PaneWorker implements ConversationWorker {
   async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender, userText?: string): Promise<void> {
     signal?.throwIfAborted();
     this.onEvent = onEvent;
-    await this.deliver({ type: "prompt", text, sender, userText }, sender);
+    await this.deliver({ type: "prompt", text, sender, userText });
   }
   revokeReplies(userId?: string): void {
+    if (!userId || userId === this.userId) this.lastInput = undefined;
     for (const [token, grant] of this.replies)
       if (!userId || grant.sender.userId === userId) this.replies.delete(token);
     // Revoke late defers without breaking workspace identity on queued inputs.
@@ -255,24 +258,30 @@ class PaneWorker implements ConversationWorker {
     this.revokeReplies();
     return this.deliver({ type: "abort" });
   }
-  private async deliver(payload: object, sender?: Sender): Promise<void> {
+  private async deliver(payload: { type: "prompt" | "abort"; text?: string; userText?: string; sender?: Sender }): Promise<void> {
     if (!this.isConnected()) throw new Error("Pi worker is not connected");
+    const { sender } = payload;
     const id = randomBytes(12).toString("hex");
     if (sender) {
       if (this.senders.size >= 256) this.senders.delete(this.senders.keys().next().value!);
       this.senders.set(id, { ...sender });
     }
+    const plain = sender?.chatType === "p2p" && sender.userId === this.userId &&
+      sender.userId === this.options.adminId && payload.userText && payload.userText === payload.text;
+    const previous = plain && this.lastInput?.chat === sender.chatId ? this.lastInput.id : undefined;
+    this.lastInput = plain ? { chat: sender.chatId, id } : undefined;
     let timer: NodeJS.Timeout | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
         this.deliveries.set(id, { resolve, reject });
         timer = setTimeout(() => reject(new Error("Pi worker handoff timed out; delivery is uncertain, not retried")), 10_000);
-        this.socket!.write(`${JSON.stringify({ ...payload, id })}\n`, (error) => {
+        this.socket!.write(`${JSON.stringify({ ...payload, id, previous })}\n`, (error) => {
           if (error) reject(new Error("Pi worker handoff failed; delivery is uncertain, not retried"));
         });
       });
     } catch (error) {
       this.senders.delete(id);
+      if (this.lastInput?.id === id) this.lastInput = undefined;
       throw error;
     } finally { clearTimeout(timer); this.deliveries.delete(id); }
   }
@@ -324,7 +333,7 @@ class PaneWorker implements ConversationWorker {
         }
       } else {
         const sender = this.senders.get(message.deliveryId);
-        if (!(message.action === "reply" && sender?.repliesStopped)) request = parseRequest(message, sender);
+        if (!sender?.repliesStopped || message.action === "workspace") request = parseRequest(message, sender);
       }
       if (request && this.options.onRequest) response = await this.options.onRequest(this.userId, request,
         AbortSignal.any([controller.signal, this.abort.signal]));

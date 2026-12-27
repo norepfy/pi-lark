@@ -45,12 +45,15 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   };
   let deliveryId: string | undefined;
   let activeInput: string | undefined;
+  let previousInput: string | undefined;
+  const receipts = new Set<string>();
   let localInput = false;
   let continuations = new AbortController();
   let inputRevision = 0;
   const release = () => {
     inputRevision++;
-    activeInput = undefined;
+    activeInput = previousInput = undefined;
+    receipts.clear();
     if (deliveryId) send({ type: "release", id: deliveryId });
     deliveryId = undefined;
   };
@@ -103,7 +106,11 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       if (!textTimer) textTimer = setTimeout(flushText, 150);
     } else {
       outputOpen = event.type !== "done";
-      if (event.type === "done") discardText();
+      if (event.type === "done") {
+        discardText();
+        if (receipts.size) event = { ...event, text: [...receipts, event.text].join("\n\n") };
+        receipts.clear();
+      }
       send(event);
     }
   };
@@ -144,7 +151,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
           ? `From \`${sender.userId}\` · ${sender.chatType === "group" ? "Group" : "DM"} \`${sender.chatId}\`\n\n${message.text}`
           : message.text;
         pi.sendMessage({ customType: inputType, content, display: true,
-          details: { history: { kind: "request" }, ...(sender && { deliveryId: message.id, userText: message.userText }) },
+          details: { history: { kind: "request" }, ...(sender && { deliveryId: message.id, userText: message.userText, previous: message.previous }) },
         }, { triggerTurn: true, deliverAs: "followUp" });
         // Only confirms handoff to Pi, never model completion. Do not retry an
         // uncertain delivery: Pi may have already queued or executed it.
@@ -205,7 +212,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
               throw Error("当前私聊回合已结束。");
           }
           return {
-            input, signal: continuations.signal,
+            input, turn: id, previous: previousInput, signal: continuations.signal,
             async authorize(preview?: string, signal?: AbortSignal) {
               check();
               signal?.throwIfAborted();
@@ -213,6 +220,11 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
               signal?.throwIfAborted();
               check();
               if (!result.ok) throw Error(result.text);
+            },
+            receipt(summary: string) {
+              check();
+              receipts.add(summary);
+              emit({ type: "progress", text: summary });
             },
             defer() {
               check();
@@ -261,9 +273,11 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       }
       release();
       if (direct && event.message.role === "custom") {
-        deliveryId = (event.message.details as { deliveryId?: string } | undefined)?.deliveryId;
+        const details = event.message.details as { deliveryId?: string; previous?: string; userText?: unknown } | undefined;
+        deliveryId = details?.deliveryId;
+        previousInput = details?.previous;
         // Never reconstruct authorization from rendered text, quoted posts or file names.
-        const userText = (event.message.details as { userText?: unknown } | undefined)?.userText;
+        const userText = details?.userText;
         activeInput = typeof userText === "string" ? userText : "";
       }
       forwardReply = direct;

@@ -45,6 +45,7 @@ Start an interactive Pi session in `herdr` from the target project and trust it 
 - **Later replies:** “When the tests finish, send the results and report here.” Pi can use `lark_reply` after the turn ends to send text, a file, or both to this DM or group. No project push target is needed. Background events are not automatically forwarded.
 - **Group access (admin only):** `@bot 授权 @Alice 使用你` — pick both `@mentions` from the client. Group-wide authorization applies only to that group.
 - **Proactive notifications (admin only):** Send `以后把消息推送到这里` in the target chat (`@mention` the bot first in groups).
+- **Recurring reports:** `/new` does not inherit old replies or stop tasks running in other sessions. For ongoing reports, verify the project's single push destination and explicitly ask the session running the task to use `lark_push`. Changing the destination affects the whole project. Never redirect private replies there automatically. Send `清除推送目标` to disable project pushes; stop the scheduled task separately.
 
 Always `@mention` the current bot in groups—even for admins and after group-wide authorization.
 

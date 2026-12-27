@@ -38,7 +38,7 @@ export function registerPushTools(pi: ExtensionAPI, handlers: PushToolHandlers):
   if (handlers.reply) pi.registerTool({
     name: "lark_reply",
     label: "Reply to This Chat",
-    description: "Send a requested file (30 MB max) or a later update to this bound chat. Normal chat answers are automatic: send only the file in that turn. Never relay local or unrelated content without explicit consent.",
+    description: "Send requested files (≤30 MB) to this chat. Direct Lark answers are automatic. Background answers aren't: send requested updates here and check the result. Never relay local or unrelated content without explicit consent.",
     parameters: Type.Object({
       text: Type.Optional(Type.String({ description: "Later update, up to 12,000 UTF-8 bytes." })),
       path: Type.Optional(Type.String({ description: "Absolute or workspace-relative file path." })),

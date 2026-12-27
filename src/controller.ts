@@ -671,7 +671,13 @@ export class BotController {
       if (!workers.reset) throw new Error("当前 Pi 会话不支持重置历史。");
       await this.changeSession(key, message.chatId, workers.reset(key));
       this.workspace.forget(key);
-      await transport.send(message.chatId, "已开启新的 Pi 会话。", message.id);
+      let notice = "已开启新的 Pi 会话。";
+      if (key === this.options.config.adminId) {
+        notice += "旧会话的临时名称、操作确认和回信不会继承。其他会话的定时任务不会自动停止，若要继续接收汇报，请重新联系执行任务的会话。";
+        if (this.options.config.pushTarget?.chatId === message.chatId)
+          notice += "\n本聊天仍是项目推送目标，可发送「清除推送目标」解除。";
+      }
+      await transport.send(message.chatId, notice, message.id);
       return;
     }
     if (!value.arg) {
@@ -973,7 +979,7 @@ export class BotController {
       handoffStarted = true;
       await worker.run(request, (event) => {
         if (this.active) output.receive(event);
-      }, signal, { userId, chatType, chatId }, original.mergedForward || original.unsupported
+      }, signal, { userId, chatType, chatId }, hasContext(original) || original.mergedForward || original.unsupported
         ? "" : original.commandText ?? original.text);
       // Handoff is complete. Pi owns any model work and follow-up queue from here.
     } catch (error) {
