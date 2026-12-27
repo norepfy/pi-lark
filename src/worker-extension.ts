@@ -144,7 +144,8 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
           ? `From \`${sender.userId}\` · ${sender.chatType === "group" ? "Group" : "DM"} \`${sender.chatId}\`\n\n${message.text}`
           : message.text;
         pi.sendMessage({ customType: inputType, content, display: true,
-          ...(sender ? { details: { deliveryId: message.id, userText: message.userText } } : {}) }, { triggerTurn: true, deliverAs: "followUp" });
+          details: { history: { kind: "request" }, ...(sender && { deliveryId: message.id, userText: message.userText }) },
+        }, { triggerTurn: true, deliverAs: "followUp" });
         // Only confirms handoff to Pi, never model completion. Do not retry an
         // uncertain delivery: Pi may have already queued or executed it.
         send({ type: "accepted", id: message.id });
