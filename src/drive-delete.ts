@@ -7,7 +7,7 @@ const types = new Set(["docx", "doc", "sheet", "bitable", "file", "mindnote", "s
 
 /** Never append --yes to model argv. Reconstruct a single, unambiguous operation. */
 export function deletionTarget(args: string[]): FileTarget {
-  const invalid = new WorkspaceError("高风险操作仅支持单个目标：drive +delete --file-token ID --type 类型。不能删除快捷方式或传入多个目标。");
+  const invalid = new WorkspaceError("High-risk deletion supports one target: drive +delete --file-token ID --type TYPE. Shortcuts and multiple targets are not supported.");
   const flags = new Map<string, string>();
   for (let i = 2; i < args.length; i++) {
     const arg = args[i];
@@ -33,16 +33,16 @@ export async function fileTitle(run: Run, target: FileTarget): Promise<string> {
   const file = Array.isArray(files) && files.length === 1 ? files[0] : undefined;
   if (result?.ok !== true || file?.doc_token !== target.token || file?.doc_type !== target.type ||
       typeof file.title !== "string" || !file.title.trim())
-    throw new WorkspaceError("无法核实文件名称、类型或 ID，未删除。请检查访问权限和目标文件。");
+    throw new WorkspaceError("Could not verify the file name, type or ID. Nothing deleted. Check permissions and the target file.");
   return file.title;
 }
 
 export async function deleteConfirmed(run: Run, target: FileTarget, title: string) {
   if (await fileTitle(run, target) !== title)
-    throw new WorkspaceError("文件名称已变化，未删除。请重新核对。");
+    throw new WorkspaceError("File name changed. Nothing deleted. Verify the file again.");
   const text = await run(["drive", "+delete", "--file-token", target.token, "--type", target.type, "--yes"]);
   const result = JSON.parse(text);
   if (result?.ok !== true || result.data?.file_token !== target.token || result.data.type !== target.type)
-    throw new WorkspaceError("无法核实删除结果，请检查文件状态，勿自动重试。");
-  return { text, status: result.data.deleted === true ? "已删除。" : "删除请求已提交，尚未确认完成。请勿重复提交。" };
+    throw new WorkspaceError("Deletion uncertain. Check the file before proceeding. Do not retry automatically.");
+  return { text, status: result.data.deleted === true ? "Deleted." : "Deletion submitted but not yet confirmed. Do not resubmit." };
 }

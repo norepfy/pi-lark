@@ -10,10 +10,10 @@ const bin = () => process.env.HERDR_BIN_PATH || "herdr";
 
 export function requireHerdr(): void {
   if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) {
-    throw new Error("请先在 herdr 中启动 Pi。");
+    throw new Error("Start Pi in Herdr first.");
   }
   try { execFileSync(bin(), ["--version"], { ...options, timeout: 5000 }); }
-  catch { throw new Error("请安装 herdr，并确认可从 PATH 执行。"); }
+  catch { throw new Error("Install Herdr and make sure herdr is on PATH."); }
 }
 
 /** herdr prints `{result}` (plain text for `pane read`) or `{error: {code, message}}` (exit 1). */
@@ -24,7 +24,7 @@ async function herdr(args: string[], { raw, ...overrides }: { timeout?: number; 
     overrides.signal?.throwIfAborted();
     let code = "failed";
     try { code = JSON.parse(error.stdout || error.stderr).error.code; } catch {}
-    throw new Error(`herdr ${args.slice(0, 2).join(" ")} 执行失败（${code}）。`);
+    throw new Error(`herdr ${args.slice(0, 2).join(" ")} failed (${code}).`);
   }
   return raw ? stdout : stdout.trim() ? JSON.parse(stdout).result : undefined;
 }
@@ -40,7 +40,7 @@ async function openTab(name: string, signal?: AbortSignal): Promise<string> {
   const current = await herdr(["pane", "current", "--current"], { signal });
   signal?.throwIfAborted();
   const workspace = current?.pane?.workspace_id;
-  if (typeof workspace !== "string" || !workspace) throw new Error("无法读取 herdr 当前工作区，未创建 Pi 会话标签页。");
+  if (typeof workspace !== "string" || !workspace) throw new Error("Could not read the current Herdr workspace. No Pi tab created.");
   // Do not time out or abort creation: herdr may already have created the tab,
   // and its reply is the only way to learn the root pane id needed for cleanup.
   const { root_pane } = await herdr([

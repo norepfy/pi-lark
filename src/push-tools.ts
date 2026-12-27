@@ -30,7 +30,8 @@ export function registerPushTools(pi: ExtensionAPI, handlers: PushToolHandlers):
       text: Type.String({ description: "Plain text to post. Write it so it makes sense to readers who cannot see this conversation." }),
     }),
     execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
-      if (Buffer.byteLength(params.text) > MAX_PUSH_BYTES) throw new Error("推送内容过长，请缩短后重试。");
+      if (!params.text.trim()) throw new Error("Empty push message.");
+      if (Buffer.byteLength(params.text) > MAX_PUSH_BYTES) throw new Error(`Push too long. Limit: ${MAX_PUSH_BYTES} bytes.`);
       return result(await handlers.push(params.text, ctx));
     },
   });

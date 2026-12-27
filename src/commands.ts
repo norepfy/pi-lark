@@ -13,16 +13,16 @@ const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 export function validateCommands(value: unknown): Record<string, BotCommandConfig> {
   if (value === undefined) return {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("机器人配置无效：commands 必须是以命令名为键的对象。");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid bot configuration: commands must be an object keyed by command name.");
   const commands: Record<string, BotCommandConfig> = {};
   for (const [name, raw] of Object.entries(value)) {
     const spec = raw as { argv?: unknown } | null;
-    if (!COMMAND_NAME.test(name)) throw new Error("机器人配置无效：命令名称无效，只能包含字母、数字、下划线和连字符。");
-    if (isBuiltin(name.toLowerCase())) throw new Error(`机器人配置无效：/${name} 是内置命令，请更换名称。`);
+    if (!COMMAND_NAME.test(name)) throw new Error("Invalid bot configuration: command names may contain only letters, digits, underscores and hyphens.");
+    if (isBuiltin(name.toLowerCase())) throw new Error(`Invalid bot configuration: /${name} is built in. Choose another name.`);
     if (!spec || typeof spec !== "object" || !Array.isArray(spec.argv) ||
       spec.argv.length === 0 || spec.argv.length > 64 ||
       spec.argv.some((arg) => typeof arg !== "string" || !arg || arg.length > 4096 || arg.includes("\0"))) {
-      throw new Error(`机器人配置无效：命令 ${name} 的 argv 必须是非空字符串数组。`);
+      throw new Error(`Invalid bot configuration: argv for ${name} must be a nonempty array of strings.`);
     }
     commands[name] = { argv: [...spec.argv as string[]] };
   }

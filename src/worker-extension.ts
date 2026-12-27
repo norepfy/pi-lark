@@ -44,28 +44,26 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (socket && !socket.destroyed && !socket.writableEnded) socket.write(`${JSON.stringify(message)}\n`);
   };
   let deliveryId: string | undefined;
-  let activeInput: string | undefined;
-  let previousInput: string | undefined;
   const receipts = new Set<string>();
   let localInput = false;
   let continuations = new AbortController();
   let inputRevision = 0;
   const release = () => {
     inputRevision++;
-    activeInput = previousInput = undefined;
     receipts.clear();
     if (deliveryId) send({ type: "release", id: deliveryId });
     deliveryId = undefined;
   };
   const request = (payload: WorkerRequest<{ deliveryId: string }> | ResumeRequest, signal?: AbortSignal): Promise<WorkerResponse> => new Promise((resolve) => {
     if (stopping || !socket || socket.destroyed || socket.writableEnded) {
-      resolve({ ok: false, text: "与 Lark 控制端的连接不可用。" }); return;
+      resolve({ ok: false, text: "Lark controller connection unavailable." }); return;
     }
     const id = randomBytes(12).toString("hex");
     const cancel = () => {
       send({ type: "cancel", id });
-      const reason = signal?.aborted ? "已中断。" : "Lark 控制端超时未响应。";
-      requests.get(id)?.({ ok: false, text: payload.action === "reply" ? reason + "发送结果不明，请核实，勿自动重发。" : reason });
+      const reason = signal?.aborted ? "Interrupted." : "Lark controller timed out.";
+      const sending = payload.action === "reply" || payload.action === "push" || payload.action === "resume";
+      requests.get(id)?.({ ok: false, text: sending ? reason + " Delivery unknown. Check chat before retrying." : reason });
       requests.delete(id);
     };
     const timeout = payload.action === "workspace" ? 24 * 60_000
@@ -80,7 +78,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   });
   const cleanup = (): void => {
     stopping = true; continuations.abort(); clearTimeout(textTimer); queuedText = undefined;
-    for (const resolve of requests.values()) resolve({ ok: false, text: "Lark 会话正在关闭。" });
+    for (const resolve of requests.values()) resolve({ ok: false, text: "Lark session closing." });
     requests.clear();
   };
   const shutdown = (): void => {
@@ -127,7 +125,8 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         const resolve = requests.get(message.id);
         if (resolve) {
           requests.delete(message.id);
-          resolve({ ok: message.ok === true, text: typeof message.text === "string" ? message.text : "" });
+          const text = typeof message.text === "string" ? message.text : "";
+          resolve(message.ok === true ? { ok: true, text } : { ok: false, text: text || "No error details from the Lark controller." });
         }
         continue;
       }
@@ -151,7 +150,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
           ? `From \`${sender.userId}\` · ${sender.chatType === "group" ? "Group" : "DM"} \`${sender.chatId}\`\n\n${message.text}`
           : message.text;
         pi.sendMessage({ customType: inputType, content, display: true,
-          details: { history: { kind: "request" }, ...(sender && { deliveryId: message.id, userText: message.userText, previous: message.previous }) },
+          details: { history: { kind: "request" }, ...(sender && { deliveryId: message.id }) },
         }, { triggerTurn: true, deliverAs: "followUp" });
         // Only confirms handoff to Pi, never model completion. Do not retry an
         // uncertain delivery: Pi may have already queued or executed it.
@@ -170,7 +169,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     }),
     execute: async (_id, { args, userScopes }, signal) => {
       signal?.throwIfAborted();
-      if (!forwardReply || !deliveryId) throw new Error("工作区工具仅可用于当前飞书消息。");
+      if (!forwardReply || !deliveryId) throw new Error("Workspace tools require a current Lark message.");
       const response = await request({ action: "workspace", deliveryId, args, userScopes }, signal);
       if (!response.ok) throw new Error(response.text);
       return { content: [{ type: "text", text: response.text }], details: {} };
@@ -179,15 +178,15 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   if (socketPath) pi.registerTool({
     name: "lark_manage",
     label: "Lark Bot Settings",
-    description: "Change this project's future Lark push destination or bot access, not a one-off send or task update. Only for a direct, unambiguous admin request, never discussion, quotes or hypothetical changes. User = one real mention or open_id in this message; group = this entire group. Wait for the sender's confirmation and report the result.",
-    promptSnippet: "Set or stop future Lark notifications here; grant or revoke bot access",
+    description: "Admin only. Read project push settings (target-status) or management help (help). Change settings only on a direct, unambiguous request, not discussion, quotes, hypotheticals or one-off updates. set-here replaces the project's only push target; stop-here affects this chat only. Use clear-target only for explicit project-wide removal, even if the destination is elsewhere. User = one real mention or open_id in this message; group = this entire group. Changes await the sender's card confirmation. Report the actual result.",
+    promptSnippet: "Inspect or change Lark push settings and bot access; management help",
     promptGuidelines: ["For Lark bot access or push settings use lark_manage, never a verbal promise or file edit. Ask if the change or scope is unclear."],
     parameters: Type.Object({
-      operation: Type.String({ enum: ["set-here", "stop-here", "allow-user", "deny-user", "allow-group", "deny-group"] }),
+      operation: Type.String({ enum: ["target-status", "help", "set-here", "stop-here", "clear-target", "allow-user", "deny-user", "allow-group", "deny-group"] }),
     }, { additionalProperties: false }),
     execute: async (_id, { operation }, signal) => {
       signal?.throwIfAborted();
-      if (!forwardReply || !deliveryId) throw new Error("仅可处理当前飞书消息。");
+      if (!forwardReply || !deliveryId) throw new Error("This operation requires a current Lark message.");
       const response = await request({ action: "manage", deliveryId, operation }, signal);
       if (!response.ok) throw new Error(response.text);
       return { content: [{ type: "text", text: response.text }], details: {} };
@@ -197,15 +196,16 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     push: (value) => request({ action: "push", text: value }),
     async reply(message, signal) {
       if (forwardReply && message.text !== undefined)
-        throw new Error("本回合文字会自动回复，请直接回答。若需附件，请仅发送文件。此次未发送任何内容。");
+        throw new Error("Text replies are automatic on this turn. Answer directly or send just the file. Nothing sent.");
       const revision = inputRevision;
       if (localInput) {
-        const preview = [message.text, message.path && "文件：" + message.path].filter(Boolean).join("\n");
-        if (!await ctx?.ui.confirm("发送到此标签页绑定的飞书聊天？", preview, { signal }))
-          throw new Error("未确认，不发送本机内容。");
+        const preview = [message.text, message.path && "File: " + message.path].filter(Boolean).join("\n");
+        if (await ctx?.ui.select(`Send to the Lark chat bound to this tab?\n${preview}`,
+          ["Cancel", "Send"], { signal, blockedKind: "permission" }) !== "Send")
+          throw new Error("Not confirmed. Local content was not sent.");
       }
       signal?.throwIfAborted();
-      if (revision !== inputRevision) throw new Error("当前输入已切换，未发送。");
+      if (revision !== inputRevision) throw new Error("Input changed. Nothing sent.");
       return request({ action: "reply", ...message, deliveryId }, signal);
     },
   });
@@ -213,7 +213,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     ctx = eventCtx;
     ctx.ui.setStatus("lark", botBadge("🐣", process.env.PI_LARK_BRAND));
     if (!socketPath || !runId || !token) {
-      ctx.ui.notify("Lark 会话未配置本机通信连接，请重新打开会话。", "error"); ctx.shutdown(); return;
+      ctx.ui.notify("Local Lark connection not configured. Reopen the session.", "error"); ctx.shutdown(); return;
     }
     if (process.env.PI_LARK_ADMIN_DM === "1") {
       // Generic session entrance. Bind the request before any asynchronous
@@ -222,14 +222,13 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         ctx: eventCtx,
         current() {
           const id = deliveryId;
-          const input = activeInput;
-          if (input === undefined || !forwardReply || !id) throw Error("仅可在当前管理员私聊中使用。");
+          if (!forwardReply || !id) throw Error("An active admin DM is required.");
           function check() {
             if (id !== deliveryId || stopping || !forwardReply)
-              throw Error("当前私聊回合已结束。");
+              throw Error("The DM turn has ended.");
           }
           return {
-            input, turn: id, previous: previousInput, signal: continuations.signal,
+            signal: continuations.signal,
             async authorize(preview?: string, signal?: AbortSignal) {
               check();
               signal?.throwIfAborted();
@@ -286,17 +285,11 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       if (!direct) {
         initialLarkBatch = false;
         discardText();
-        if (outputOpen) emit({ type: "done", text: "本次回复已结束。" });
+        if (outputOpen) emit({ type: "done", text: "Reply complete." });
       }
       release();
-      if (direct && event.message.role === "custom") {
-        const details = event.message.details as { deliveryId?: string; previous?: string; userText?: unknown } | undefined;
-        deliveryId = details?.deliveryId;
-        previousInput = details?.previous;
-        // Never reconstruct authorization from rendered text, quoted posts or file names.
-        const userText = details?.userText;
-        activeInput = typeof userText === "string" ? userText : "";
-      }
+      if (direct && event.message.role === "custom")
+        deliveryId = (event.message.details as { deliveryId?: string } | undefined)?.deliveryId;
       forwardReply = direct;
       text = "";
     }
@@ -315,7 +308,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     const reason = event.message.stopReason;
     if (reason === "error") {
       discardText();
-      pendingEnd = { type: "done", text: "Pi 回合执行失败。", error: true };
+      pendingEnd = { type: "done", text: "Pi turn failed.", error: true };
       return;
     }
     // Pi may only attach the phase at the end of a streamed block. Close its
@@ -324,7 +317,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     text = textFrom(event.message, reason === "aborted" ? undefined : commentary);
     for (const note of commentary) emit({ type: "done", text: note });
     if (reason === "length") {
-      pendingEnd = { type: "done", text: (text ? text + "\n\n" : "") + "⚠️ 回复达到长度限制，已截断。" };
+      pendingEnd = { type: "done", text: (text ? text + "\n\n" : "") + "⚠️ Reply truncated at the length limit." };
       return;
     }
     if (commentary.length && !text.trim()) return;
@@ -332,22 +325,22 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       emit({ type: "text", text });
       return;
     }
-    emit({ type: "done", text: reason === "aborted" ? "⏹ 已停止当前回合。" : text || "（没有文本回复）", error: false });
+    emit({ type: "done", text: reason === "aborted" ? "⏹ Turn stopped." : text || "(No text reply)", error: false });
     forwardReply = false;
   });
-  pi.on("tool_execution_start", (event) => emit({ type: "progress", text: `正在调用工具：${event.toolName}` }));
-  pi.on("tool_execution_end", (event) => emit({ type: "progress", text: `${event.isError ? "工具执行失败" : "工具执行完成"}：${event.toolName}` }));
+  pi.on("tool_execution_start", (event) => emit({ type: "progress", text: `Running tool: ${event.toolName}` }));
+  pi.on("tool_execution_end", (event) => emit({ type: "progress", text: `${event.isError ? "Tool failed" : "Tool finished"}: ${event.toolName}` }));
   pi.on("agent_settled", () => {
     release();
     if (pendingEnd) finishPending();
-    else if (outputOpen || queuedText !== undefined) emit({ type: "done", text: text || "当前回合已结束。" });
+    else if (outputOpen || queuedText !== undefined) emit({ type: "done", text: text || "Turn ended." });
     initialLarkBatch = false;
     localInput = false;
     forwardReply = false;
   });
-  pi.on("ui_prompt_start", () => { if (outputOpen) emit({ type: "progress", text: "正在等待本地确认…" }); });
+  pi.on("ui_prompt_start", () => { if (outputOpen) emit({ type: "progress", text: "Waiting for local confirmation…" }); });
   const blockSwitch = () => {
-    ctx?.ui.notify("此标签页已绑定一个 Lark 聊天。请先停止机器人，再单独管理会话历史。", "warning");
+    ctx?.ui.notify("This tab is bound to a Lark chat. Stop the bot before managing session history.", "warning");
     return { cancel: true as const };
   };
   pi.on("session_before_switch", blockSwitch); pi.on("session_before_fork", blockSwitch);

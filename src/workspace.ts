@@ -40,21 +40,21 @@ async function installCli(): Promise<string> {
 
 class InvalidGrant extends WorkspaceError {}
 
-const highRisk = "无法安全确认此高风险操作，未执行。请移除 --yes，使用明确目标与内联参数重新发起。";
+const highRisk = "Cannot safely confirm this high-risk action. Nothing executed. Remove --yes and specify the target and arguments inline.";
 class ConfirmationRequired extends WorkspaceError {}
 
 /** Display the exact operation, not a model-authored summary. Never approve mutable file inputs. */
 function operationDetails(args: string[], token: string, secret: string): string {
   for (const arg of args) {
     if (/(?:^|=)(?:@|-{1,2}$)|^--(?:file|input|body-file|data-file)(?:=|$)/.test(arg))
-      throw new WorkspaceError("高风险操作不支持文件或外部输入，请改用内联参数。");
+      throw new WorkspaceError("High-risk actions require inline arguments, not files or external input.");
     if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(arg.replace(/[\t\r\n\u200d]/g, "")))
-      throw new WorkspaceError("高风险操作参数含不可见控制字符，无法安全展示。");
+      throw new WorkspaceError("Invisible control characters prevent a safe preview of this high-risk action.");
     if (arg.includes(token) || arg.includes(secret) || /(?:password|authorization|(?:access|refresh)[_-]?token|app[_-]?secret|api[_-]?key|bearer\s)/i.test(arg))
-      throw new WorkspaceError("高风险操作参数可能含凭据，不会发送到卡片。请移除敏感信息。");
+      throw new WorkspaceError("Arguments may contain credentials. Remove sensitive information before requesting a confirmation card.");
   }
   const details = JSON.stringify(args);
-  if (Buffer.byteLength(details) > 2400) throw new WorkspaceError("高风险操作参数过长，无法完整展示，请拆分请求。");
+  if (Buffer.byteLength(details) > 2400) throw new WorkspaceError("Arguments too long for a complete preview. Split this high-risk action into smaller requests.");
   return details;
 }
 
@@ -75,10 +75,13 @@ function calendarDeletion(args: string[]): "preview" | "confirm" | undefined {
   return preview ? "preview" : "confirm";
 }
 
-function cliFailure(stderr: string, config: BotConfig, user: boolean, partial?: string, code?: string | number): WorkspaceError {
+function cliFailure(stderr: string, config: BotConfig, user: boolean, confirmed: boolean, partial?: string, code?: string | number): WorkspaceError {
   // Progress and timezone warnings can precede the final (possibly multiline) JSON envelope.
   let error;
   try { error = JSON.parse(stderr.slice(stderr.lastIndexOf("\n{") + 1)).error; } catch { /* never forward raw stderr */ }
+  const detail = Number.isSafeInteger(error?.code) ? "Lark API error " + error.code
+    : typeof code === "number" ? "lark-cli exited with code " + code : "Could not run lark-cli";
+  if (confirmed) return new WorkspaceError(detail + ".");
   if (code === 10) {
     if (!partial?.trim() && error?.type === "confirmation" && error.subtype === "confirmation_required" &&
         error.risk === "high-risk-write" && typeof error.action === "string" && error.action)
@@ -86,24 +89,24 @@ function cliFailure(stderr: string, config: BotConfig, user: boolean, partial?: 
     return new WorkspaceError(highRisk);
   }
   // Partial batch results live on stdout. A progress line on stderr is not an error envelope.
-  if (!error && partial) return new WorkspaceError("可能部分成功，请核对结果，勿自动重试：\n" + partial);
+  if (!error && partial) return new WorkspaceError("Possible partial success. Check the result and do not retry automatically:\n" + partial);
   if (error?.type === "confirmation_required" || error?.subtype === "confirmation_required")
     return new WorkspaceError(highRisk);
   // The CLI reports alternatives, not a list of cumulative requirements.
   const choices: string[] = Array.isArray(error?.missing_scopes) ? error.missing_scopes.filter(validScope) : [];
   const need = choices.find(s => /[:.]read$/.test(s)) ?? choices.find(s => /[:.]readonly$/.test(s)) ?? choices[0];
   if (user && ["missing_scope", "token_scope_insufficient"].includes(error?.subtype))
-    return new InvalidGrant("个人权限不足，请核实后使用包含 " + (need ?? "所需权限") + " 的 userScopes 重新授权。");
+    return new InvalidGrant("Insufficient personal permissions. Verify and authorize again with " + (need ?? "the required scopes") + " in userScopes.");
   if (need) {
-    return new WorkspaceError("请应用管理员确认开通权限并发布后重试：" + scopeApplyUrl(config, [need]) +
-      (user ? "；个人授权需包含 " + need : ""));
+    return new WorkspaceError("Ask the app administrator to enable and publish the permissions, then retry: " + scopeApplyUrl(config, [need]) +
+      (user ? ". Personal authorization also requires " + need : ""));
   }
   if (error?.type === "authorization" || error?.type === "permission")
-    return new WorkspaceError("请检查应用权限，并将资源分享给" + (user ? "当前用户" : "机器人") + "后重试。");
+    return new WorkspaceError("Check app permissions and share the resource with " + (user ? "the current user" : "the bot") + " before retrying.");
   if (error?.type === "authentication" && user)
-    return new InvalidGrant("个人授权已失效，请重新发起任务授权。");
-  if (error?.type === "validation") return new WorkspaceError("参数无效，请通过 --help 或 schema 核对命令。");
-  return new WorkspaceError("工作区命令失败或输出过大，未自动重试。请检查资源权限、缩小查询范围，并确认写入结果。");
+    return new InvalidGrant("Personal authorization expired. Restart the task to authorize again.");
+  if (error?.type === "validation") return new WorkspaceError("Invalid arguments. Check the command with --help or schema.");
+  return new WorkspaceError(detail + ". Verify writes before retrying.");
 }
 
 function validScope(s: unknown): s is string {
@@ -145,18 +148,18 @@ async function execute(file: string, args: string[], config: BotConfig, token: s
       const timeout = confirmed ? 180_000 : 60_000;
       const { stdout } = await exec(file, args, { env, cwd: output ?? home, signal, timeout, maxBuffer: 64_000 });
       if (output && (await readdir(output)).length) {
-        const text = clean(stdout.trimEnd()) + "\n下载目录：" + output;
+        const text = clean(stdout.trimEnd()) + "\nDownload directory: " + output;
         output = undefined; // Retain only completed downloads; never retain the CLI home.
         return text;
       }
       return clean(stdout);
     } catch (error) {
       const { stdout, stderr, code, killed } = error as { stdout?: string; stderr?: string; code?: number | string; killed?: boolean };
-      if (killed && confirmed)
-        throw new WorkspaceError("操作可能已提交，等待结果超时。请先核对状态，勿重复执行。");
       if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
-        throw new WorkspaceError("输出过大，请缩小查询范围（如指定 schema 的具体方法或用 --jq 过滤）；写操作请先核对结果，勿重复执行。");
-      throw cliFailure(stderr ?? "", config, user, stdout && !signal.aborted ? clean(stdout) : undefined, code);
+        throw new WorkspaceError("Output too large. Narrow the query with --jq. Verify writes before retrying.");
+      if (killed && !signal.aborted)
+        throw new WorkspaceError(confirmed ? "lark-cli timed out." : "lark-cli timed out. Verify writes before retrying.");
+      throw cliFailure(stderr ?? "", config, user, confirmed, stdout && !signal.aborted ? clean(stdout) : undefined, code);
     }
   } finally {
     await rm(home, { recursive: true, force: true });
@@ -189,22 +192,22 @@ export class Workspace {
       const args = [...input];
       const discovery = ["skills", "schema", "--help"].includes(args[0]) || args.includes("--help") || args.includes("-h");
       if (args.some(arg => /^--as(=|$)/.test(arg)))
-        throw new WorkspaceError("请移除 --as。私聊个人数据请用 userScopes 指定最小权限，使用 schema 查询（如 calendar.events.instance_view）。");
+        throw new WorkspaceError("Remove --as. For personal data in a DM, use schema (e.g. calendar.events.instance_view) to request minimal permissions via userScopes.");
       const calendarDelete = !discovery && calendarDeletion(args);
       const target = !discovery && args[0] === "drive" && args[1] === "+delete" && !args.includes("--dry-run")
         ? deletionTarget(args) : undefined;
       if (!target && args.some(arg => /^--yes(=|$)/.test(arg))) throw new WorkspaceError(highRisk);
       if (!domains.has(args[0]) || args.some(arg => /^--profile(=|$)/.test(arg) || arg.includes("\0")))
-        throw new WorkspaceError("仅支持工作区命令、--help、schema 和 skills，不传 --profile。");
+        throw new WorkspaceError("Only workspace commands, --help, schema and skills are supported. Omit --profile.");
       const userScopes = target && explicitScopes ? deleteScopes :
         explicitScopes ?? (!discovery && primaryAgenda(args) ? ["calendar:calendar.event:read"] : undefined);
       const user = userScopes !== undefined;
-      if (user && key.startsWith("group:")) throw new WorkspaceError("个人身份仅限已授权的私聊，请私聊机器人。");
+      if (user && key.startsWith("group:")) throw new WorkspaceError("Personal identity requires an authorized DM. Message the bot privately.");
       if (explicitScopes && (!explicitScopes.length || explicitScopes.length > 12 || !explicitScopes.every(validScope)))
-        throw new WorkspaceError("请通过 schema 查询并指定当前任务所需的最小 userScopes。");
+        throw new WorkspaceError("Use schema to find the minimum userScopes required for this task.");
       await check();
       const file = await (installing ??= installCli().finally(() => { installing = undefined; }))
-        .catch(() => { throw new WorkspaceError("自动准备官方 lark-cli 失败，请检查 npm 和下载网络后重试。"); });
+        .catch(() => { throw new WorkspaceError("Could not prepare the official lark-cli. Check npm and network access, then retry."); });
       await check();
       if (discovery) return { ok: true, text: await execute(file, args, config, undefined, false, signal, this.downloads) };
       let token;
@@ -213,7 +216,7 @@ export class Workspace {
         const requested = [...new Set(userScopes)].sort().join(" ");
         let grant: UserGrant | undefined = this.grants.get(key)?.get(requested);
         if (!grant || grant.expiresAt <= Date.now()) {
-          if (this.authorizing.has(key)) throw new WorkspaceError("此私聊已有授权进行中，请稍后重试。");
+          if (this.authorizing.has(key)) throw new WorkspaceError("Authorization already in progress in this DM. Try again later.");
           this.authorizing.add(key);
           try {
             grant = await authorizeUser(config, key, userScopes, async message => {
@@ -236,7 +239,7 @@ export class Workspace {
         }
         token = grant.token;
       } else token = await transport.tenantToken?.();
-      if (!token) throw new WorkspaceError("无法获得机器人凭证，请检查应用状态后重试。");
+      if (!token) throw new WorkspaceError("Could not obtain bot credentials. Check app status and try again.");
       const run = async (argv: string[], confirmed = false) => {
         await check();
         submitted = confirmed || argv.includes("--yes");
@@ -244,7 +247,7 @@ export class Workspace {
         await check();
         return text;
       };
-      const identity = user ? "你的个人账号" : "机器人";
+      const identity = user ? "your personal account" : "the bot";
       if (!target) {
         if (calendarDelete !== "confirm") {
           try { return { ok: true, text: await run(args) }; }
@@ -256,26 +259,29 @@ export class Workspace {
         await check();
         const details = operationDetails(args, token, config.appSecret);
         const text = await this.approvals.run(transport, {
-          chat, sender: senderId, title: "确认执行飞书高风险操作？", button: "确认执行",
-          details: `执行身份：${identity}\n完整命令参数：${details}\n可能影响多人或不可撤销，请核对所有目标。`,
+          chat, sender: senderId, title: "Confirm high-risk Lark action?", button: "Confirm",
+          details: `Acting as: ${identity}\nFull command arguments: ${details}\nThis may affect others or be irreversible. Check all targets.`,
         }, signal, async () => ({
           text: await run(calendarDelete ? args : [...args, "--yes"], true),
-          status: "命令已返回，请核对结果，勿重复提交。",
+          status: "Command returned. Verify the result and do not resubmit.",
         }));
         return { ok: true, text };
       }
       const title = await fileTitle(run, target);
       const label = title.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 200);
       const text = await this.approvals.run(transport, {
-        chat, sender: senderId, title: target.type === "folder" ? "确认删除整个文件夹及其内容？" : "确认删除飞书文件？", button: "确认删除",
-        details: `文件：${label}\n类型：${target.type}\nID：${target.token}\n执行身份：${identity}`,
+        chat, sender: senderId, title: target.type === "folder" ? "Delete the entire folder and its contents?" : "Delete this Lark file?", button: "Delete",
+        details: `File: ${label}\nType: ${target.type}\nID: ${target.token}\nActing as: ${identity}`,
       }, signal, () => deleteConfirmed(run, target, title));
       return { ok: true, text };
     } catch (error) {
       if (error instanceof InvalidGrant) this.forget(key);
-      if (submitted) return { ok: false, text: "操作可能已执行，请先核对结果，勿重复提交。" };
-      return { ok: false, text: signal.aborted ? "已中断，未自动重试。" :
-        error instanceof WorkspaceError ? error.message : "工作区请求失败，请检查连接、授权及账号后重试。" };
+      if (submitted) {
+        const reason = error instanceof WorkspaceError ? error.message : "No confirmed result from lark-cli.";
+        return { ok: false, text: reason + " This may have run. Verify the result and do not resubmit." };
+      }
+      return { ok: false, text: signal.aborted ? "Interrupted. Not retried automatically." :
+        error instanceof WorkspaceError ? error.message : "No workspace result. Check the connection and account. Verify writes before retrying." };
     }
   }
 }

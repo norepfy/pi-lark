@@ -36,16 +36,17 @@ pi install -l /absolute/path/to/pi-lark
 
 </details>
 
-Start an interactive Pi session in `herdr` from the target project and trust it (run `/reload` first if Pi is already open). In the local terminal, enter **配置 Lark Bot** or `/lark link` and scan the QR code to bind the admin. Once permissions, event subscriptions, and app publishing are complete, trusted projects with a bound admin listen automatically. See [initial setup](SETUP.md).
+Start an interactive Pi session in `herdr` from the target project and trust it (run `/reload` first if Pi is already open). In the local terminal, run `/lark link` and scan the QR code to bind the admin. Once permissions, event subscriptions, and app publishing are complete, trusted projects with a bound admin listen automatically. See [initial setup](SETUP.md).
 
 ## Try it
 
 - **DM:** “What meetings do I have tomorrow?” — primary calendar lookups use your personal identity, not the bot’s calendar.
 - **DM or group:** Ask the bot to summarize a shared document, send images or files, or reply to an attachment with instructions.
 - **Later replies:** “When the tests finish, send the results and report here.” Pi can use `lark_reply` after the turn ends to send text, a file, or both to this DM or group. No project push target is needed. Background events are not automatically forwarded.
-- **Group access (admin only):** `@bot 授权 @Alice 使用你` — pick both `@mentions` from the client. Group-wide authorization applies only to that group.
-- **Push and access settings (admin only):** Say “Send future notifications to this group”, “Stop pushing here” or “Revoke @Alice’s bot access”. For natural requests, verify the change on the card in the same chat and confirm it yourself. A verbal reply isn't confirmation. Stopping here leaves other destinations alone; removing a personal grant leaves group access intact. The [exact commands](SETUP.md#授权与推送) run directly without a second prompt.
-- **Recurring reports:** `/new` does not inherit old replies or stop tasks running in other sessions. For ongoing reports, verify the project's single push destination and explicitly ask the session running the task to use `lark_push`. Changing the destination affects the whole project. Never redirect private replies there automatically. Send `清除推送目标` to disable project pushes; stop the scheduled task separately.
+- **Bot settings (admin only):** Ask “Where do project notifications go?” or “How do I manage bot access?” in a standalone text message. Pi uses `lark_manage` for help and current settings. Neither needs confirmation. You can ask “Check the target and stop pushes here if it’s this group” in one message. Each message can propose at most one change.
+- **Access and push changes:** Ask in your own words. For example, “@bot let @Alice use you” (select both mentions in the client) or “Send future notifications to this group”. **Every change requires you to check the action and target and confirm on the original card within two minutes.** Text alone never counts. Group access applies only in that group and survives removal of an individual grant.
+- **Stopping pushes:** “Stop pushing here” leaves a destination elsewhere alone. To remove the project's only destination from any chat, ask “Clear the project push target” and confirm the displayed destination.
+- **Recurring reports:** `/new` does not inherit old replies or stop tasks running in other sessions. For ongoing reports, verify the project's single push destination and explicitly ask the session running the task to use `lark_push`. Changing the destination affects the whole project. Never redirect private replies there automatically. Disabling pushes does not stop the scheduled task.
 
 Always `@mention` the current bot in groups—even for admins and after group-wide authorization.
 
@@ -66,7 +67,7 @@ Custom commands must not reuse built-in command names (case-insensitive). See [a
 <details>
 <summary>Workspace auth, confirmations, media, and progress forwarding</summary>
 
-- **Optional integrations:** Admin DMs provide the [`pi:session-entry` event](https://github.com/norepfy/pi-buff/blob/main/README.md#session-entry) for trusted extensions such as `pi-peer`. Groups and other users do not get this access.
+- **Optional integrations:** Admin DMs provide the [`pi:session-entry` event](https://github.com/norepfy/pi-buff/blob/main/README.md#session-entry) for trusted extensions such as `pi-peer`. Groups and other users do not get this access. With `pi-peer`, admin DMs can message local peers without approval cards; setting or changing a peer name still requires confirmation. Update `pi-peer` first when upgrading both.
 - **Sessions & tabs:** Each DM user and each group gets its own Pi session and `herdr` tab. Authorized members in the same group share context while Pi distinguishes who spoke.
 - **Workspace CLI & identity:** The official `lark-cli` downloads via npm on first use without touching local CLI logins. Bot identity is the default and the only option in groups. For personal access, the bot sends an official link to your DM—approve on your phone with the same account while Pi stays online. Use `/stop` to cancel, or ask again after expiry or denial. App permissions may need admin approval and publication; share resources with the acting identity.
 - **Personal token lifetime:** Only approve your own requests and never forward the link. Matching requests reuse valid in-memory tokens. Restart, access removal, or `/new` clears them without revoking consent on Lark. Results may enter local chat history.

@@ -5,12 +5,18 @@ import { WorkspaceError } from "./oauth.ts";
 import { watch, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { CardUpdateRateLimit } from "./types.ts";
+import { CardUpdateRateLimit, DeliveryError } from "./types.ts";
 import { isMissing, readConfigSnapshot, readPrivateJson, updateConfig, writePrivateJson } from "./storage.ts";
 import { parseBuiltin, matchConfiguredCommand, hasContext, type BotCommand, type ConfiguredCommandMatch } from "./commands.ts";
-import { describeChange, parseManagement, resolveChange, type ManagementChange, type ManagementIntent } from "./management.ts";
+import { describeChange, resolveManagement, type ManagementChange } from "./management.ts";
 import { MAX_PROMPT_BYTES, checkReply, configuredPushTarget, type ChatReply, conversationKey, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type Sender, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
+
+function deliveryFailure(error: unknown): string {
+  if (error instanceof DeliveryError && !error.uncertain) return "Not sent. " + error.message;
+  const reason = error instanceof DeliveryError ? error.message : "No confirmation from Lark.";
+  return "Delivery unknown. " + reason + " Check chat before retrying.";
+}
 
 /** Where a full part may end: after a blank line, else a line break, else a sentence end, if that is in its second half. */
 function breakPoint(part: string): number {
@@ -38,7 +44,7 @@ export function splitText(text: string, maxBytes = 12_000): string[] {
     part += char; bytes += size;
   }
   if (part) parts.push(part);
-  return parts.length ? parts : ["（没有文本回复）"];
+  return parts.length ? parts : ["(No text reply)"];
 }
 
 /** Count Markdown header/separator pairs, not pipes in data or fenced examples. */
@@ -67,7 +73,7 @@ function splitPush(body: string): string[] {
 
 /** One in-flight edit and one coalesced pending snapshot, never an unbounded token queue. */
 export class ProgressMessage {
-  private latest = "⏳ 正在处理中…";
+  private latest = "⏳ Working…";
   private sent = "";
   private timer?: ReturnType<typeof setTimeout>;
   private pending: Promise<void> = Promise.resolve();
@@ -150,7 +156,7 @@ class ChatOutput {
   private card?: Promise<ProgressMessage | undefined>;
   private progress?: ProgressMessage;
   private text = "";
-  private status = "⏳ 正在处理中…";
+  private status = "⏳ Working…";
   private closed = false;
   private readonly stop = new AbortController();
   constructor(private transport: BotTransport, private chatId: string, private interval: number | undefined,
@@ -162,7 +168,7 @@ class ChatOutput {
     if (!this.card) {
       const card = this.tail.then(async () => {
         if (this.closed) return undefined;
-        const stream = await this.transport.startStream(this.chatId, "⏳ 正在处理中…");
+        const stream = await this.transport.startStream(this.chatId, "⏳ Working…");
         const progress = new ProgressMessage(stream, this.interval, this.onError);
         if (this.closed) { await progress.finish(undefined); return undefined; }
         if (this.card === card) { this.progress = progress; progress.set(`${this.status}\n\n${this.text}`); }
@@ -173,8 +179,8 @@ class ChatOutput {
     }
     if (event.type === "done") {
       const card = this.card;
-      const text = event.text || this.text || (event.error ? "Pi 回合执行失败。" : "（没有文本回复）");
-      this.card = undefined; this.progress = undefined; this.text = ""; this.status = "⏳ 正在处理中…";
+      const text = event.text || this.text || (event.error ? "Pi turn failed." : "(No text reply)");
+      this.card = undefined; this.progress = undefined; this.text = ""; this.status = "⏳ Working…";
       this.tail = card.then(async (progress) => {
         if (!progress) return;
         if (this.closed) { await progress.finish(undefined); return; }
@@ -187,7 +193,7 @@ class ChatOutput {
       }).catch(async (error) => {
         this.onError(error);
         if (!this.closed) await this.transport.send(this.chatId,
-          "⚠️ 回复发送失败或不完整，请在本机 Pi 会话中查看完整结果。为避免重复发送，未自动重试。").catch(this.onError);
+          "⚠️ Reply failed or was incomplete. Check the local Pi session for the full result. Not retried to avoid duplicates.").catch(this.onError);
       });
     } else this.progress?.set(`${this.status}\n\n${this.text}`);
   }
@@ -246,9 +252,9 @@ export interface ControllerOptions {
 const PUSH_WINDOW_MS = 60_000, PUSH_MAX_PER_WINDOW = 20, PUSH_MAX_PARTS = 4;
 /** Addressed but unusable. Answering beats silence, which is indistinguishable from a lost message. */
 function unsupportedNote(message: IncomingMessage): string {
-  if (message.unsupported === "empty_text") return "@ 之后没有内容。请把要我做的事写在 @ 后面。";
-  if (message.unsupported === "content") return "这条消息的内容无法解析，请改用文字重新发送。";
-  return `暂不支持 ${message.text} 类型，请改用文字或文件重新发送。`;
+  if (message.unsupported === "empty_text") return "Please add your request after the @mention.";
+  if (message.unsupported === "content") return "Could not parse the message. Please resend it as text.";
+  return `Unsupported message type: ${message.text}. Please resend as text or a file.`;
 }
 
 export class BotController {
@@ -293,18 +299,18 @@ export class BotController {
 
   async start(): Promise<void> {
     if (this.active) return;
-    if (this.stopping) throw new Error("Lark 控制端正在停止，请稍后重试。");
-    if (!this.options.config.adminId) throw new Error("请先在本机扫码绑定管理员。");
+    if (this.stopping) throw new Error("The Lark controller is stopping. Try again later.");
+    if (!this.options.config.adminId) throw new Error("Scan the QR code locally to bind an administrator first.");
     for (const [file, ids] of [["seen.json", this.seen], ["rejected.json", this.rejected]] as const) {
       ids.clear();
       try {
         const stored = await readPrivateJson(join(this.options.stateDir, file)) as { appId: string; ids: string[] };
         if (!stored || !Array.isArray(stored.ids) || stored.ids.some((x) => typeof x !== "string"))
-          throw new Error(`${file} 格式无效，请检查消息去重记录。`);
+          throw new Error(`Invalid ${file}. Check the message deduplication records.`);
         if (stored.appId === this.options.config.appId) for (const id of stored.ids.slice(-HISTORY_LIMIT)) ids.add(id);
       } catch (error) { if (!isMissing(error)) throw error; }
     }
-    if (this.stopping) throw new Error("Lark 控制端在启动期间已停止。");
+    if (this.stopping) throw new Error("The Lark controller stopped during startup.");
     this.active = true;
     this.startupGate = new Promise<void>((resolve) => { this.openStartupGate = resolve; });
     const openGate = () => { const open = this.openStartupGate; this.openStartupGate = undefined; open?.(); };
@@ -317,12 +323,12 @@ export class BotController {
       if (!this.active || this.stopping) {
         // A non-cancellable transport may have completed its handshake after stop.
         await this.options.transport.stop();
-        throw new Error("Lark 控制端在建立连接期间已停止。");
+        throw new Error("The Lark controller stopped while connecting.");
       }
       // Re-read the authoritative config after handshake so changes made during
       // startup cannot be missed by a cached allowlist or command snapshot.
       await this.reloadConfigAtStartup();
-      if (!this.active || this.stopping) throw new Error("Lark 控制端在建立连接期间已停止。");
+      if (!this.active || this.stopping) throw new Error("The Lark controller stopped while connecting.");
     } catch (error) {
       openGate();
       await this.stop().catch(() => {});
@@ -366,11 +372,11 @@ export class BotController {
   private async reloadConfigAtStartup(): Promise<void> {
     let snapshot;
     try { snapshot = await readConfigSnapshot(this.options.stateDir); }
-    catch { throw new Error("机器人配置缺失或无效，已取消启动。"); }
-    if (!snapshot) throw new Error("机器人配置缺失或无效，已取消启动。");
+    catch { throw new Error("Bot configuration missing or invalid. Startup cancelled."); }
+    if (!snapshot) throw new Error("Bot configuration missing or invalid. Startup cancelled.");
     const loaded = snapshot.config;
-    if (loaded.appId !== this.options.config.appId) throw new Error("机器人配置的 App ID 已变化，请检查项目配置。");
-    if (!loaded.adminId) throw new Error("管理员未绑定，已取消启动。");
+    if (loaded.appId !== this.options.config.appId) throw new Error("The bot App ID changed. Check the project configuration.");
+    if (!loaded.adminId) throw new Error("No administrator bound. Startup cancelled.");
     this.applyConfig(loaded, snapshot.fingerprint);
   }
 
@@ -409,13 +415,13 @@ export class BotController {
     try { snapshot = await readConfigSnapshot(this.options.stateDir); }
     catch (error) { this.stopAfterConfigFailure(error); return; }
     if (!snapshot) {
-      this.stopAfterConfigFailure(new Error("机器人配置缺失或无法验证，已停止监听。"));
+      this.stopAfterConfigFailure(new Error("Bot configuration missing or unverifiable. Listener stopped."));
       return;
     }
     if (snapshot.fingerprint === this.configFingerprint) return;
     const loaded = snapshot.config;
     if (loaded.appId !== this.options.config.appId) {
-      this.stopAfterConfigFailure(new Error("机器人配置的 App ID 已变化，已停止监听；请检查项目配置。"));
+      this.stopAfterConfigFailure(new Error("The bot App ID changed. Listener stopped. Check the project configuration."));
       return;
     }
     this.applyConfig(loaded, snapshot.fingerprint);
@@ -477,16 +483,13 @@ export class BotController {
       } catch (error) {
         this.onError(error);
         // No work has run yet, so leave the ID available for a retry.
-        this.controlReply(message, "⚠️ 本地状态写入失败，这条消息没有执行，请重新发送。");
+        this.controlReply(message, "⚠️ Could not save local state. This request did not run. Please resend it.");
         return;
       }
       remember(this.seen, message.id);
       if (!this.active) { this.undelivered?.push(message); return; }
       const key = conversationKey(message);
-      // Only direct text is eligible, whether explicit or interpreted in the ordinary Pi turn.
       const plain = message.managementText && !hasContext(message) && !message.mergedForward && !message.unsupported;
-      const intent = plain && parseManagement(message);
-      if (intent) { await this.manage(message, intent); return; }
       const management = plain && message.userId === this.options.config.adminId ? message : undefined;
       const botCommand = parseBuiltin(message.text);
       const configuredCommand = botCommand ? undefined : matchConfiguredCommand(message, this.options.config.commands);
@@ -508,7 +511,7 @@ export class BotController {
           const current = matchConfiguredCommand(message, this.options.config.commands);
           if (!current || current.name !== configuredCommand.name || JSON.stringify(current.def.argv) !== JSON.stringify(configuredCommand.def.argv)) {
             if (this.active) await this.options.transport.send(message.chatId,
-              `命令 /${configuredCommand.name} 的配置已变化或已删除，未执行旧任务。`, message.id);
+              `Command /${configuredCommand.name} changed or was removed. The old command did not run.`, message.id);
             return;
           }
           await this.executeConfiguredCommand(message, key, current, groupId);
@@ -521,7 +524,7 @@ export class BotController {
       let queue = this.users.get(key);
       if (!queue) { queue = { tail: Promise.resolve(), count: 0, stops: 0 }; this.users.set(key, queue); }
       if (queue.count >= 20 || Buffer.byteLength(message.text) > MAX_PROMPT_BYTES) {
-        void this.options.transport.send(message.chatId, "消息过长或队列已满（最多 20 条），请稍后重试。", message.id).catch(this.onError);
+        void this.options.transport.send(message.chatId, "Message too long or queue full (20 messages max). Try again later.", message.id).catch(this.onError);
         return;
       }
       this.enqueue(queue, run);
@@ -555,56 +558,37 @@ export class BotController {
     this.controlReplies.set(chatId, task);
   }
 
-  private async manage(message: IncomingMessage, intent: ManagementIntent): Promise<void> {
-    const { config } = this.options;
-    const reply = (text: string) => this.controlReply(message, text);
-    if (message.userId !== config.adminId) {
-      reply("只有管理员可以管理授权和推送目标。");
-      return;
-    }
-    if (intent.action === "help") {
-      reply("请单独发送管理请求，例如：授权 @某人 使用你、允许本群使用你、撤销本群授权、以后把消息推送到这里、清除推送目标。");
-      return;
-    }
-    if (intent.action === "target-status") { reply(this.describeTarget()); return; }
-    try { reply(await this.applyChange(message, intent)); }
-    catch (error) {
-      this.onError(error);
-      reply("未能确认配置更新，请在本机检查机器人状态。");
-    }
-  }
-
   private async applyChange(message: IncomingMessage, intent: ManagementChange,
-    approval?: { signal: AbortSignal; target: PushTarget | null }): Promise<string> {
+    approval: { signal: AbortSignal; target: PushTarget | null }): Promise<string> {
     const { config, stateDir } = this.options;
     let notice = "";
     await updateConfig(stateDir, (current) => {
-      approval?.signal.throwIfAborted();
+      approval.signal.throwIfAborted();
       if (!this.active || current.appId !== config.appId || current.adminId !== message.userId)
-        throw new WorkspaceError("管理员或应用配置已改变，未执行。");
-      if (approval && !("scope" in intent) && JSON.stringify(current.pushTarget) !== JSON.stringify(approval.target))
-        throw new WorkspaceError("确认期间推送目标已变化，未执行。请核对后重新发起。");
+        throw new WorkspaceError("Admin or app settings changed. No action taken.");
+      if (!("scope" in intent) && JSON.stringify(current.pushTarget) !== JSON.stringify(approval.target))
+        throw new WorkspaceError("Push target changed during confirmation. Nothing changed. Check the target and try again.");
       switch (intent.action) {
         case "set-target":
           current.pushTarget = { version: 1, appId: current.appId, chatId: message.chatId,
             chatType: message.chatType ?? "p2p", setBy: message.userId, setAt: new Date().toISOString() };
-          notice = "已将当前聊天设为项目的唯一推送目标。";
+          notice = "This chat is now the project's only push target.";
           break;
-        case "clear-target":
+        case "stop-here": case "clear-target":
           current.pushTarget = null;
-          notice = "已清除推送目标。";
+          notice = "Push target cleared.";
           break;
         case "allow": case "deny": {
           const group = intent.scope === "group";
-          if (group && (message.chatType !== "group" || message.chatId !== intent.id)) throw new Error("群聊不匹配。");
-          if (!group && intent.id === current.adminId) { notice = "管理员身份不能通过聊天修改。"; break; }
+          if (group && (message.chatType !== "group" || message.chatId !== intent.id)) throw new Error("Group chat mismatch.");
+          if (!group && intent.id === current.adminId) { notice = "You cannot change the administrator in chat."; break; }
           const key = group ? "groups" : "allowlist";
           const subjects = new Set(current[key]);
           if (intent.action === "allow") subjects.add(intent.id); else subjects.delete(intent.id);
           current[key] = [...subjects].sort();
-          notice = (intent.action === "allow" ? "已授权" : "已撤销授权：") + (group ? "本群（仅限群内 @机器人）" : intent.id) + "。";
+          notice = (intent.action === "allow" ? "Access granted: " : "Access revoked: ") + (group ? "this group (only when the bot is mentioned here)" : intent.id) + ".";
           if (intent.action === "deny" && !group && current.groups?.length)
-            notice += "仅移除个人授权，整群授权仍有效。";
+            notice += " Only individual access was removed. Group access still applies.";
           break;
         }
       }
@@ -632,22 +616,22 @@ export class BotController {
     const current = this.running.get(key), worker = this.liveChannel(key)?.worker;
     current?.controller.abort();
     for (const [call, active] of this.senderCalls) if (active.key === key) call.abort();
-    const command = current?.command ? `已请求停止自定义命令 ${current.command}。` : "";
+    const command = current?.command ? `Requested cancellation of custom command ${current.command}. ` : "";
     if (command && !worker?.interrupt) return command;
-    if (!current && !worker) return "当前没有会话。";
+    if (!current && !worker) return "No active session.";
     try { await worker?.interrupt?.(); }
     catch (error) {
       this.onError(error);
-      return command + "无法确认 Pi 是否已停止，请检查对应的 herdr 标签页。";
+      return command + "Could not confirm that Pi stopped. Check the corresponding Herdr tab.";
     }
-    return command + "已请求 Pi 中断当前操作；已交给 Pi 的排队消息由 Pi 管理。";
+    return command + "Asked Pi to interrupt the current operation. Pi manages any messages already queued there.";
   }
 
   private async commandFailed(error: unknown, name: BotCommand["name"], chatId: string, replyTo: string): Promise<void> {
     this.onError(error);
     // A confirmation can fail after the change was committed. Never retry a reset.
     if (this.active) await this.options.transport.send(chatId,
-      `⚠️ /${name} 执行或回复失败，请在本机检查 Pi 会话状态。`, replyTo);
+      `⚠️ /${name} failed to run or reply. Check the local Pi session.`, replyTo);
   }
 
   private liveChannel(key: string) {
@@ -674,19 +658,19 @@ export class BotController {
   private async executeCommand(message: IncomingMessage, key: string, value: BotCommand): Promise<void> {
     const { transport, workers } = this.options;
     if (value.name === "stop") {
-      this.controlReply(message, value.arg ? "用法：/stop" : this.interrupt(key));
+      this.controlReply(message, value.arg ? "Usage: /stop" : this.interrupt(key));
       return;
     }
     if (value.name === "new") {
-      if (value.arg || hasContext(message)) { this.controlReply(message, "用法：/new（请单独发送，不带参数、引用或附件。）"); return; }
-      if (!workers.reset) throw new Error("当前 Pi 会话不支持重置历史。");
+      if (value.arg || hasContext(message)) { this.controlReply(message, "Usage: /new (send it alone, without arguments, quotes or attachments)."); return; }
+      if (!workers.reset) throw new Error("This Pi session does not support resetting history.");
       await this.changeSession(key, message.chatId, workers.reset(key));
       this.workspace.forget(key);
-      let notice = "已开启新的 Pi 会话。";
+      let notice = "Started a new Pi session.";
       if (key === this.options.config.adminId) {
-        notice += "旧会话的临时名称、操作确认和回信不会继承。其他会话的定时任务不会自动停止，若要继续接收汇报，请重新联系执行任务的会话。";
+        notice += " Temporary names, approvals and replies from the old session do not carry over. Scheduled tasks in other sessions keep running. Contact those sessions again to continue receiving updates.";
         if (this.options.config.pushTarget?.chatId === message.chatId)
-          notice += "\n本聊天仍是项目推送目标，可发送「清除推送目标」解除。";
+          notice += "\nThis chat is still the project push target. Ask to clear the push target to remove it.";
       }
       await transport.send(message.chatId, notice, message.id);
       return;
@@ -698,23 +682,23 @@ export class BotController {
         this.modelCards.set(message.chatId, { messageId: id, key, ...(message.chatType === "group" ? {} : { ownerId: message.userId }) });
       } else {
         const list = (this.options.availableModels ?? []).slice(0, 80).map((model) => `- ${model.provider}/${model.id}`).join("\n");
-        await transport.send(message.chatId, `当前模型：${current ? `${current.provider}/${current.id}` : "未设置"}\n${list}`, message.id);
+        await transport.send(message.chatId, `Current model: ${current ? `${current.provider}/${current.id}` : "not set"}\n${list}`, message.id);
       }
       return;
     }
     const model = await this.selectModel(key, message.chatId, value.arg);
     if (!model) {
-      await transport.send(message.chatId, "模型不可用。请发送 /model 查看可用模型。", message.id);
+      await transport.send(message.chatId, "Model unavailable. Send /model to see available models.", message.id);
       return;
     }
-    await transport.send(message.chatId, `已切换当前会话模型：${model.provider}/${model.id}\n下一条消息将使用该模型继续当前历史。`, message.id);
+    await transport.send(message.chatId, `Switched this session to ${model.provider}/${model.id}.\nYour next message will use this model with the current history.`, message.id);
   }
 
   private async selectModel(key: string, chatId: string, choice: string): Promise<ModelSpec | undefined> {
     const { workers, availableModels } = this.options;
     const model = availableModels?.find(item => `${item.provider}/${item.id}` === choice);
     if (!model) return;
-    if (!workers.setModel) throw new Error("当前 Pi 会话不支持切换模型。");
+    if (!workers.setModel) throw new Error("This Pi session does not support switching models.");
     await this.changeSession(key, chatId, workers.setModel(key, model));
     return model;
   }
@@ -750,16 +734,16 @@ export class BotController {
 
   /** A worker can propose a change, but cannot supply its origin or approve it. */
   async handleWorkerRequest(key: string, request: WorkerRequest, signal = new AbortController().signal): Promise<WorkerResponse> {
-    if (!this.active) return { ok: false, text: "Lark 机器人当前未在监听。" };
+    if (!this.active) return { ok: false, text: "The Lark bot is not listening." };
     if (request.action === "workspace" || request.action === "admin-dm" || request.action === "manage") {
       const chat = this.channels.get(key)?.chatId, { config, transport } = this.options;
       const group = key.startsWith("group:");
       if (!chat || (group ? key !== "group:" + chat : key !== request.senderId))
-        return { ok: false, text: "工作区身份与当前会话不匹配。" };
+        return { ok: false, text: "Workspace identity does not match this session." };
       const requiresAdmin = request.action !== "workspace";
       if (requiresAdmin && (request.chatId !== chat || request.senderId !== config.adminId ||
           (request.action === "admin-dm" && group)))
-        return { ok: false, text: "不符合管理员或聊天要求。" };
+        return { ok: false, text: "Administrator or chat requirements not met." };
       const call = new AbortController();
       const groupId = group ? chat : undefined;
       const active = AbortSignal.any([signal, call.signal]);
@@ -769,7 +753,7 @@ export class BotController {
         const current = this.options.config;
         if (!this.active || this.channels.get(key)?.chatId !== chat || config.appSecret !== current.appSecret ||
             config.brand !== current.brand || (requiresAdmin && request.senderId !== current.adminId) || !this.isAllowed(request.senderId, groupId))
-          throw new WorkspaceError("会话或权限已变化，请重新发起任务。");
+          throw new WorkspaceError("Session or permissions changed. Please start the task again.");
       };
       this.senderCalls.set(call, { key, senderId: request.senderId, groupId, requiresAdmin });
       try {
@@ -777,20 +761,25 @@ export class BotController {
         await check();
         if (request.action === "manage") {
           const source = request.management;
-          const change = source && resolveChange(source, request.operation);
+          const change = source && resolveManagement(source, request.operation);
           if (!source || !change || source.userId !== request.senderId || source.chatId !== chat || conversationKey(source) !== key)
-            throw new WorkspaceError("无法核对操作对象。请单独发送纯文本，指定当前聊天、整个本群或一位真实 @ 的用户。");
+            throw new WorkspaceError("Could not verify the target. Send a separate text message specifying this chat, the entire group or one real @mention.");
+          if (change.action === "help")
+            return { ok: true, text: "Send a separate request to grant access to @someone, allow or revoke access for this group, push future updates here, or clear the push target." };
+          if (change.action === "target-status") return { ok: true, text: this.describeTarget() };
           if ("scope" in change && change.id === request.senderId)
-            throw new WorkspaceError("管理员身份不能通过聊天修改。");
-          const target = this.options.config.pushTarget;
-          if (change.action === "clear-target" && this.pushTarget?.chatId !== chat)
-            throw new WorkspaceError("本聊天不是当前推送目标，未更改其他聊天。要关闭整个项目的推送，请单独发送「清除推送目标」。");
+            throw new WorkspaceError("You cannot change the administrator in chat.");
+          const target = this.pushTarget;
+          if (change.action === "stop-here" && (target?.chatId !== chat || target.chatType !== (source.chatType ?? "p2p")))
+            throw new WorkspaceError("This chat is not the push target. No other chat was changed.");
+          if (change.action === "clear-target" && !target) return { ok: true, text: this.describeTarget() };
+          const snapshot = this.options.config.pushTarget;
           const text = await this.approvals.run(transport, {
-            chat, sender: request.senderId, replyTo: source.id, title: "确认修改机器人设置？",
-            details: describeChange(change, chat), button: "确认修改",
+            chat, sender: request.senderId, replyTo: source.id, title: "Change bot settings?",
+            details: describeChange(change, chat, this.describeTarget()), button: "Confirm change",
           }, active, async () => {
             await check();
-            const notice = await this.applyChange(source, change, { signal: active, target });
+            const notice = await this.applyChange(source, change, { signal: active, target: snapshot });
             return { text: notice, status: notice };
           });
           return { ok: true, text };
@@ -799,10 +788,10 @@ export class BotController {
           return await this.reply(key, { text: request.replyText }, active, request.senderId);
         } else if (request.preview !== undefined) {
           await this.approvals.run(transport, {
-            chat, sender: request.senderId, title: "确认本次操作", details: request.preview, button: "允许一次",
+            chat, sender: request.senderId, title: "Confirm this action", details: request.preview, button: "Allow once",
           }, active, async () => {
             await check();
-            return { text: "", status: "已授权一次，执行结果以会话回复为准。" };
+            return { text: "", status: "Approved once. Check the chat reply for the result." };
           });
         }
         return { ok: true, text: "" };
@@ -813,7 +802,7 @@ export class BotController {
     }
     if (request.action === "push") return this.push(request.text);
     if (request.action === "reply") return this.reply(key, request, signal, request.senderId);
-    return { ok: false, text: "不支持该操作。" };
+    return { ok: false, text: "Unsupported action." };
   }
 
   private async reply(key: string, message: ChatReply, signal: AbortSignal, senderId?: string): Promise<WorkerResponse> {
@@ -822,16 +811,16 @@ export class BotController {
     const channel = this.liveChannel(key);
     const userId = senderId ?? channel?.lastUserId;
     const grant = userId && channel?.replies.get(userId);
-    if (!channel || !userId || !grant) return { ok: false, text: "当前聊天未启用回复，请等待新的已授权消息。" };
+    if (!channel || !userId || !grant) return { ok: false, text: "Replies are disabled for this chat until a new authorized message arrives." };
     const { transport } = this.options;
     const check = async () => {
       await this.syncConfig();
       if (!this.active || signal.aborted || this.liveChannel(key)?.replies.get(userId) !== grant ||
           !this.isAllowed(userId, channel.groupId))
-        throw new Error("聊天已停止或权限已变化。");
+        throw new DeliveryError("Chat stopped or permissions changed.");
     };
     const { path, name, text } = message;
-    if (path && !transport.sendFile) return { ok: false, text: "暂不支持文件，此次未发送任何内容。" };
+    if (path && !transport.sendFile) return { ok: false, text: "Files are not supported. Nothing sent." };
     let fileSent = false;
     try {
       if (path) {
@@ -845,16 +834,16 @@ export class BotController {
       }
     } catch (error) {
       this.onError(error);
-      const status = path && !fileSent ? "文件未能确认送达。" + (text ? "文字未发送。" : "")
-        : (fileSent ? "文件已发送。" : "") + "文字未能确认送达。";
-      return { ok: false, text: status + "请先核实，勿自动重发。" };
+      const status = deliveryFailure(error);
+      if (fileSent) return { ok: false, text: "File sent. Text: " + status };
+      return { ok: false, text: path && text ? "File: " + status + " Text not sent." : status };
     }
-    return { ok: true, text: (fileSent ? "文件已发送。" : "") + (text ? "文字已发送。" : "") };
+    return { ok: true, text: fileSent ? (text ? "File and text sent" : "File sent") : "Sent" };
   }
 
   describeTarget(): string {
-    if (!this.pushTarget) return "未配置推送目标。在目标聊天里让机器人把该聊天设为推送目标即可。";
-    return `当前推送目标：${this.pushTarget.chatType === "group" ? "群聊" : "私聊"} ${this.pushTarget.chatId}（设置于 ${this.pushTarget.setAt || "未知时间"}）。`;
+    if (!this.pushTarget) return "No push target configured. Ask the bot in the desired chat to set it as the push target.";
+    return `Current push target: ${this.pushTarget.chatType === "group" ? "group" : "DM"} ${this.pushTarget.chatId} (set at ${this.pushTarget.setAt || "unknown time"}).`;
   }
 
 
@@ -862,48 +851,50 @@ export class BotController {
   async push(text: string): Promise<WorkerResponse> {
     // A file watcher is only a hint: a push can arrive before its callback.
     if (this.active) await this.syncConfig();
-    if (!this.active) return { ok: false, text: "Lark 机器人当前未在监听，无法推送。" };
+    if (!this.active) return { ok: false, text: "The Lark bot is not listening. Cannot push." };
     const target = this.pushTarget;
-    if (!target) return { ok: false, text: "尚未配置推送目标，无法推送。" };
+    if (!target) return { ok: false, text: "No push target configured. Cannot push." };
     const body = text.trim();
-    if (!body) return { ok: false, text: "推送内容为空。" };
+    if (!body) return { ok: false, text: "Empty push message." };
     const all = splitPush(body), parts = all.slice(0, PUSH_MAX_PARTS);
-    if (all.length > PUSH_MAX_PARTS) parts[parts.length - 1] += "\n\n（内容过长，已截断）";
+    if (all.length > PUSH_MAX_PARTS) parts[parts.length - 1] += "\n\n(Message truncated)";
     const now = Date.now();
     this.pushBudget = this.pushBudget.filter((card) => card.pending || now - card.at < PUSH_WINDOW_MS);
     // Reserve the whole push; unsent cards must not expire while a network call is pending.
     if (this.pushBudget.length + parts.length > PUSH_MAX_PER_WINDOW) {
-      return { ok: false, text: `推送过于频繁（每分钟最多 ${PUSH_MAX_PER_WINDOW} 条），请稍后重试。` };
+      return { ok: false, text: `Push rate limit reached (${PUSH_MAX_PER_WINDOW} messages per minute). Try again later.` };
     }
     const reservations = parts.map(() => ({ at: now, pending: true }));
     this.pushBudget.push(...reservations);
     try {
       for (const [index, part] of parts.entries()) {
         if (index > 0) await this.syncConfig();
-        if (!this.active) return { ok: false, text: "机器人已停止，推送中断。" };
+        if (!this.active) return { ok: false, text: "Bot stopped. Push interrupted." };
         if (this.pushTarget?.chatId !== target.chatId || this.pushTarget.chatType !== target.chatType)
-          return { ok: false, text: "推送目标已变化，剩余内容未发送。" };
+          return { ok: false, text: "Push target changed. Remaining content not sent." };
         await this.options.transport.send(target.chatId, part);
         reservations[index]!.at = Date.now(); reservations[index]!.pending = false;
       }
     } catch (error) {
       this.onError(error);
-      return { ok: false, text: "推送失败，请检查机器人是否仍在目标聊天中、以及网络与权限。" };
+      const sent = reservations.filter(card => !card.pending).length;
+      const part = parts.length > 1 ? `${sent}/${parts.length} sent. Part ${sent + 1}: ` : "";
+      return { ok: false, text: part + deliveryFailure(error) };
     } finally {
       for (const card of reservations) if (card.pending) { card.at = Date.now(); card.pending = false; }
     }
-    const notice = all.length > parts.length ? "（内容过长，已截断）" : "";
-    return { ok: true, text: `已推送到${target.chatType === "group" ? "群聊" : "私聊"} ${target.chatId}。${notice}` };
+    const notice = all.length > parts.length ? " (Message truncated)" : "";
+    return { ok: true, text: `Sent to ${target.chatType === "group" ? "group" : "DM"} ${target.chatId}.${notice}` };
   }
 
   private async executeConfiguredCommand(message: IncomingMessage, key: string, match: ConfiguredCommandMatch, groupId?: string): Promise<void> {
     const label = `/${match.name}`;
     if (hasContext(message)) {
-      await this.options.transport.send(message.chatId, `${label} 不接受引用或附件，未执行命令。`, message.id);
+      await this.options.transport.send(message.chatId, `${label} does not accept quotes or attachments. Command not run.`, message.id);
       return;
     }
     if (!match.exact) {
-      await this.options.transport.send(message.chatId, `用法：${label}（该命令为固定配置，不接受额外参数、引用或附件。）`, message.id);
+      await this.options.transport.send(message.chatId, `Usage: ${label} (no extra arguments, quotes or attachments).`, message.id);
       return;
     }
     const controller = new AbortController();
@@ -922,21 +913,21 @@ export class BotController {
     let reply: string;
     if (result.ok) {
       const body = result.output.replace(/\s+$/u, "");
-      reply = body || `命令 ${label} 已执行（无输出）。`;
+      reply = body || `Command ${label} completed with no output.`;
     } else {
       const failure = ({
-        spawn: "命令启动失败，请检查配置或程序是否可用。",
-        timeout: "命令执行超时，已终止。",
-        limit: "命令输出超过上限，已终止。",
-        exit: "命令执行失败（非零退出）。",
-        aborted: "命令已停止。",
+        spawn: "Could not start the command. Check the configuration and executable.",
+        timeout: "Command timed out and was stopped.",
+        limit: "Output limit exceeded. Command stopped.",
+        exit: "Command exited with a nonzero status.",
+        aborted: "Command stopped.",
       } as const)[result.failure];
-      reply = `⚠️ 命令 ${label} 执行失败：${failure}`;
+      reply = `⚠️ Command ${label} failed: ${failure}`;
     }
     const check = async () => {
       await this.syncConfig();
       if (!this.active || !this.isAllowed(message.userId, groupId))
-        throw new Error("聊天已停止或权限已变化。");
+        throw new Error("Chat stopped or permissions changed.");
     };
     try {
       for (const [index, part] of splitText(reply).entries()) {
@@ -964,13 +955,13 @@ export class BotController {
         if (!this.active || !this.isAllowed(userId, groupId)) return;
       }
       if (message.mergedForward && !message.quotedText && !message.attachments?.length) {
-        await transport.send(chatId, "合并转发无法读取，请重新发送原文或附件。", id);
+        await transport.send(chatId, "Could not read the forwarded messages. Please resend the original text or attachments.", id);
         return;
       }
       if (message.unsupported === "empty_text") {
         if (!message.quotedText?.trim() && !message.attachments?.length) {
           await transport.send(chatId, message.preparationWarning
-            ? "引用消息无法读取，请重新发送引用内容，或在 @ 后面写明要我做的事。"
+            ? "Could not read the quoted message. Resend its contents or add your request after the @mention."
             : unsupportedNote(message), id);
           return;
         }
@@ -992,7 +983,7 @@ export class BotController {
         : "";
       const request = [message.text, quotedText, attachmentText, preparationWarning].filter(Boolean).join("\n\n");
       if (Buffer.byteLength(request) > MAX_PROMPT_BYTES) {
-        await transport.send(chatId, "消息及引用内容过长（最多 64,000 字节），请缩短内容或改用文件附件。", id);
+        await transport.send(chatId, "Message and quoted content exceed 64,000 bytes. Shorten the message or attach a file.", id);
         return;
       }
       const worker = await workers.open(key);
@@ -1016,15 +1007,14 @@ export class BotController {
       handoffStarted = true;
       await worker.run(request, (event) => {
         if (this.active) output.receive(event);
-      }, signal, sender, hasContext(original) || original.mergedForward || original.unsupported
-        ? "" : original.commandText ?? original.text);
+      }, signal, sender);
       // Handoff is complete. Pi owns any model work and follow-up queue from here.
     } catch (error) {
       if (!handoffStarted) this.undelivered?.push(original);
       else this.disableReplies(key);
       if (!signal.aborted) this.onError(error);
       if (this.active && !signal.aborted) await transport.send(chatId,
-        "❌ 消息投递失败或状态不确定，请检查 Pi 会话。为避免重复执行，未自动重试。", id);
+        "❌ Delivery failed or is uncertain. Check the Pi session. Not retried to avoid duplicate execution.", id);
     } finally { this.running.delete(key); }
   }
 
@@ -1058,7 +1048,7 @@ export class BotController {
         if (config?.appId === this.options.config.appId) {
           await Promise.all(this.undelivered.map(async ({ userId, chatType, chatId, id }) => {
             if (!this.isAllowed(userId, chatType === "group" ? chatId : undefined, config)) return;
-            await this.options.transport.send(chatId, "⚠️ 机器人连接中断，这条消息未执行，请在恢复后重新发送。", id).catch(this.onError);
+            await this.options.transport.send(chatId, "⚠️ Bot disconnected. This request did not run. Resend it after reconnection.", id).catch(this.onError);
           }));
         }
       }

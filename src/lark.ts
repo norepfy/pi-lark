@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { PermissionPolicyError } from "./registration.ts";
 import { STATE_DIR_NAME } from "./storage.ts";
-import { CardUpdateRateLimit, type BeforeSend, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage } from "./types.ts";
+import { CardUpdateRateLimit, DeliveryError, type BeforeSend, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage } from "./types.ts";
 import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.ts";
 
 /** The SDK surface used here; exported so integration tests can supply a real-shaped fake. */
@@ -68,7 +68,7 @@ export class LarkTransport implements BotTransport {
     private readonly projectDir = process.cwd(),
     private readonly onCardKitDenied?: () => void,
   ) {
-    if (!config.appId || !config.appSecret) throw new Error("请先配置 Lark 应用凭据。");
+    if (!config.appId || !config.appSecret) throw new Error("Configure the Lark app credentials first.");
     // Product brand and the app's long-connection region can differ.
     const domain = (config.domain ?? config.brand) === "lark" ? "https://open.larksuite.com" : "https://open.feishu.cn";
     // Generated endpoint methods' second parameter is IRequestOptions, not an
@@ -102,12 +102,12 @@ export class LarkTransport implements BotTransport {
   setCardActionHandler(handler: (messageId: string, chatId: string, operatorId: string | undefined, value: unknown) => Promise<void>): void { this.onCardAction = handler; }
 
   start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void): Promise<void> {
-    if (this._state !== "stopped") return Promise.reject(new Error("Lark 连接已启动，请勿重复启动。"));
+    if (this._state !== "stopped") return Promise.reject(new Error("Lark connection already started."));
     this.onMessage = onMessage;
     this.onDisconnect = onDisconnect;
     this._state = "starting";
     const ready = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => this.failStart("Lark 连接超时，请检查网络后重试。"), START_TIMEOUT_MS);
+      const timer = setTimeout(() => this.failStart("Lark connection timed out. Check the network and try again."), START_TIMEOUT_MS);
       this.pendingStart = { resolve, reject, timer };
     });
     try {
@@ -119,9 +119,9 @@ export class LarkTransport implements BotTransport {
         this.botOpenId = info.bot.open_id;
         if (this._state === "starting") await this.ws.start({ eventDispatcher: this.dispatcher });
       })().catch((error) => this.failStart(error instanceof PermissionPolicyError
-        ? error : "无法启动 Lark 连接，请检查网络及应用凭据。"));
+        ? error : "Could not start the Lark connection. Check the network and app credentials."));
     } catch {
-      this.failStart("无法启动 Lark 连接，请检查网络及应用凭据。");
+      this.failStart("Could not start the Lark connection. Check the network and app credentials.");
     }
     return ready;
   }
@@ -129,7 +129,7 @@ export class LarkTransport implements BotTransport {
   async stop(): Promise<void> {
     if (this._state === "stopped") return;
     if (this._state === "starting") {
-      this.failStart("Lark 连接已停止。"); // also force-closes exactly once
+      this.failStart("Lark connection stopped."); // also force-closes exactly once
       return;
     }
     this._state = "stopped"; // ignores late SDK callbacks and prevents reconnect resurrection
@@ -202,8 +202,7 @@ export class LarkTransport implements BotTransport {
 
   async update(messageId: string, text: string): Promise<void> { await this.updateCard(messageId, card(text)); }
 
-  /** Upload a user-selected local file and send it as a native Feishu/Lark file message. */
-  async sendFile(chatId: string, inputPath: string, displayName?: string, beforeSend?: BeforeSend): Promise<string> {
+  private async uploadFile(inputPath: string, displayName?: string, beforeSend?: BeforeSend): Promise<string> {
     const root = await realpath(this.projectDir);
     // The user decides which readable local file to share. Relative paths are
     // resolved from the workspace; absolute paths are accepted as-is.
@@ -213,12 +212,14 @@ export class LarkTransport implements BotTransport {
     let bytes: Buffer;
     try {
       const info = await handle.stat();
-      if (!info.isFile() || info.size === 0 || info.size > 30 * 1024 * 1024) throw new Error("File must be non-empty and no larger than 30 MB.");
+      if (!info.isFile()) throw new DeliveryError("Not a regular file.");
+      if (!info.size) throw new DeliveryError("File is empty.");
+      if (info.size > 30 * 1024 * 1024) throw new DeliveryError("File exceeds 30 MB.");
       bytes = Buffer.alloc(info.size);
       let offset = 0;
       while (offset < info.size) {
         const { bytesRead } = await handle.read(bytes, offset, info.size - offset, offset);
-        if (!bytesRead) throw new Error("File changed while being read.");
+        if (!bytesRead) throw new DeliveryError("File changed while being read.");
         offset += bytesRead;
       }
     } finally { await handle.close(); }
@@ -230,13 +231,23 @@ export class LarkTransport implements BotTransport {
       return result?.file_key ? { code: 0, data: result } : result;
     }, { beforeSend });
     const fileKey = uploaded?.data?.file_key;
-    if (typeof fileKey !== "string" || !fileKey) throw this.failure();
+    if (typeof fileKey !== "string" || !fileKey) throw new DeliveryError("Lark returned no file key.");
+    return fileKey;
+  }
+
+  async sendFile(chatId: string, inputPath: string, displayName?: string, beforeSend?: BeforeSend): Promise<string> {
+    // Even if the upload timed out, no message has been sent to the chat yet.
+    const fileKey = await this.uploadFile(inputPath, displayName, beforeSend).catch(error => {
+      if (error?.code === "ENOENT") throw new DeliveryError("File not found.");
+      if (error?.code === "EACCES" || error?.code === "EPERM") throw new DeliveryError("File access denied.");
+      throw new DeliveryError("Upload failed. " + (error instanceof DeliveryError ? error.message : "Check file access."));
+    });
     const data = { msg_type: "file", content: JSON.stringify({ file_key: fileKey }), uuid: randomUUID() };
     const response = await this.request(() => this.client.im.v1.message.create({
       data: { ...data, receive_id: chatId }, params: { receive_id_type: "chat_id" },
     }), { beforeSend });
     const id = response?.data?.message_id;
-    if (typeof id !== "string" || !id) throw this.failure();
+    if (typeof id !== "string" || !id) throw new DeliveryError("Lark returned no message ID.", true);
     return id;
   }
 
@@ -267,22 +278,22 @@ export class LarkTransport implements BotTransport {
         let count = 0;
         for (const part of parts.slice(0, 100)) {
           try {
-            if (merged && part.msg_type === "merge_forward") { lines.push("[嵌套转发，以下内容按时间展开]"); continue; }
+            if (merged && part.msg_type === "merge_forward") { lines.push("[Nested forward, expanded in chronological order]"); continue; }
             const content = JSON.parse(part.body.content);
             const parsed = part.msg_type === "post" ? parsePost(content)
               : { text: quotedMessageText(content), resources: referencedResources(part.msg_type, content) };
             if (parsed.text) lines.push(merged ? JSON.stringify({ sender: part.sender?.id, text: parsed.text }) : parsed.text);
-            if (merged && !parsed.text && !parsed.resources.length) lines.push("[未支持的消息：" + part.msg_type + "]");
+            if (merged && !parsed.text && !parsed.resources.length) lines.push("[Unsupported message: " + part.msg_type + "]");
             for (const resource of parsed.resources) {
               if (merged && count >= 10) { base = { ...base, preparationWarning: "referenced_message_unavailable" }; break; }
               candidates.push({ ...resource, sourceMessageId });
               count++;
             }
-          } catch { if (!merged) throw new Error("Invalid quoted content"); lines.push("[无法读取此条消息]"); }
+          } catch { if (!merged) throw new Error("Invalid quoted content"); lines.push("[Unreadable message]"); }
         }
-        if (parts.length > 100) lines.push("[合并转发过长，仅展示前 100 条]");
+        if (parts.length > 100) lines.push("[Long forward: showing only the first 100 messages]");
         if (!lines.length && !count) throw new Error("Empty quote");
-        if (lines.length) base = { ...base, quotedText: [base.quotedText, merged ? "合并转发：\n" + lines.join("\n") : lines[0]].filter(Boolean).join("\n") };
+        if (lines.length) base = { ...base, quotedText: [base.quotedText, merged ? "Forwarded messages:\n" + lines.join("\n") : lines[0]].filter(Boolean).join("\n") };
       } catch {
         signal?.throwIfAborted();
         base = { ...base, preparationWarning: "referenced_message_unavailable" };
@@ -320,7 +331,7 @@ export class LarkTransport implements BotTransport {
       ? await this.request(() => this.client.im.v1.message.reply({ data, path: { message_id: replyTo } }), { beforeSend })
       : await this.request(() => this.client.im.v1.message.create({ data: { ...data, receive_id: chatId }, params: { receive_id_type: "chat_id" } }), { beforeSend });
     const messageId = response?.data?.message_id;
-    if (typeof messageId !== "string" || !messageId) throw this.failure();
+    if (typeof messageId !== "string" || !messageId) throw new DeliveryError("Lark returned no message ID.", true);
     return messageId;
   }
 
@@ -338,7 +349,7 @@ export class LarkTransport implements BotTransport {
 
   private connectionFailed(): void {
     if (this._state === "stopped") return;
-    const message = "Lark 连接失败，请检查网络与应用配置。";
+    const message = "Lark connection failed. Check the network and app configuration.";
     if (this._state === "starting") this.failStart(message);
     else {
       const notify = this.onDisconnect;
@@ -375,7 +386,7 @@ export class LarkTransport implements BotTransport {
 
   private close(): void {
     try { this.ws.close({ force: true }); }
-    catch (_error) { this.report("无法关闭 Lark 连接，请检查监听会话。"); }
+    catch (_error) { this.report("Could not close the Lark connection. Check the listening session."); }
   }
 
   private async cardAction(value: unknown): Promise<void> {
@@ -498,9 +509,14 @@ export class LarkTransport implements BotTransport {
       return true;
     };
     const limited = (code: unknown) => kind === "card-update" && [230429, 230020, 99991400].includes(Number(code));
+    // A later rejection can't rule out delivery on an earlier unanswered attempt.
+    let unanswered = false;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       let response: any;
-      if (beforeSend) await beforeSend();
+      if (beforeSend) await beforeSend().catch(error => {
+        if (unanswered && error instanceof DeliveryError) throw new DeliveryError(error.message, true);
+        throw error;
+      });
       signal?.throwIfAborted();
       try { response = signal ? await waitForSdk(operation(), signal) : await operation(); }
       catch (error) {
@@ -509,7 +525,8 @@ export class LarkTransport implements BotTransport {
         const http = (error as any)?.response;
         if (denied(http?.data?.code)) return undefined;
         if (limited(http?.data?.code) || (kind === "card-update" && http?.status === 429)) throw new CardUpdateRateLimit();
-        if (attempt === MAX_ATTEMPTS - 1) throw this.failure(undefined, error);
+        if (attempt === MAX_ATTEMPTS - 1) throw this.failure(undefined, error, unanswered);
+        unanswered ||= !Number.isSafeInteger(http?.data?.code);
         await delay(attempt, signal);
         continue;
       }
@@ -518,26 +535,25 @@ export class LarkTransport implements BotTransport {
       if (limited(response?.code)) throw new CardUpdateRateLimit(); // scheduler backs off; HTTP layer logged the response
       // Generated SDK methods may swallow an HTTP exception and return undefined.
       // Treat that as a transport failure rather than a non-retryable business code.
-      if ((response != null && !RETRYABLE_CODES.has(response.code)) || attempt === MAX_ATTEMPTS - 1) throw this.failure(response);
+      if ((response != null && !RETRYABLE_CODES.has(response.code)) || attempt === MAX_ATTEMPTS - 1)
+        throw this.failure(response, undefined, unanswered);
+      unanswered ||= response == null;
       await delay(attempt, signal);
     }
     throw this.failure();
   }
 
-  private failure(response?: any, cause?: unknown): Error {
-    const diagnostic = {
-      response,
-      status: (cause as any)?.response?.status,
-      headers: (cause as any)?.response?.headers,
-      responseData: (cause as any)?.response?.data,
-      errorName: cause instanceof Error ? cause.name : undefined,
-      errorMessage: cause instanceof Error ? cause.message : undefined,
-      errorCode: (cause as any)?.code,
-    };
-    debugLog("api-failure", diagnostic);
-    const message = "Lark 接口请求失败，请检查网络与应用权限。";
-    this.report(message);
-    return new Error(message);
+  private failure(response?: any, cause?: unknown, unanswered = false): Error {
+    const http = (cause as any)?.response;
+    const code = response?.code ?? http?.data?.code;
+    const rejected = Number.isSafeInteger(code) && code !== 0;
+    const message = rejected ? `Lark API error ${code}.`
+      : Number.isInteger(http?.status) ? `Lark HTTP ${http.status}.`
+      : ["ETIMEDOUT", "ECONNABORTED"].includes((cause as any)?.code) ? "Lark request timed out."
+      : "No valid response from Lark.";
+    debugLog("api-failure", { response, status: http?.status, responseData: http?.data });
+    if (this._state !== "starting") this.report(message);
+    return new DeliveryError(message, unanswered || !rejected);
   }
 
   private report(message: string): void {
@@ -569,10 +585,9 @@ function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string,
     } catch (error) {
       const failure = error as any;
       checkTokenPolicy(failure?.response?.data?.code);
-      // Preserve the full response JSON, not the Axios request/config object.
+      // The opt-in local diagnostics retain response details, never the SDK request config.
       debugLog("api-http-failure", { ...request, status: failure?.response?.status,
-        headers: failure?.response?.headers, response: failure?.response?.data,
-        errorMessage: error instanceof Error ? error.message : String(error), errorCode: failure?.code });
+        headers: failure?.response?.headers, response: failure?.response?.data });
       throw error;
     }
     checkTokenPolicy(response?.code);
@@ -683,10 +698,10 @@ function parsePost(value: unknown): { text: string; resources: ReferencedResourc
         parts.push(label); plainParts.push(label);
       }
       else if (item.tag === "img" && typeof item.image_key === "string") {
-        resources.push({ key: item.image_key, name: "image.bin", type: "image", apiType: "image" }); parts.push("[图片]");
+        resources.push({ key: item.image_key, name: "image.bin", type: "image", apiType: "image" }); parts.push("[Image]");
       } else if ((item.tag === "media" || item.tag === "file") && typeof item.file_key === "string") {
         const name = typeof item.file_name === "string" && item.file_name ? item.file_name : "attachment.bin";
-        resources.push({ key: item.file_key, name, type: "file", apiType: "file" }); parts.push(`[文件: ${name}]`);
+        resources.push({ key: item.file_key, name, type: "file", apiType: "file" }); parts.push(`[File: ${name}]`);
       }
     }
     if (parts.join("")) lines.push(parts.join(""));
@@ -761,7 +776,7 @@ export function cardMarkdown(text: string): string {
     /!\[([^\]\n]*)\]\(([^)\n]*)\)/g, (match, alt: string, inner: string) => {
       const target = inner.trim().replace(/\s+"[^"]*"$/, "");
       if (/^img_[\w-]+$/.test(target)) return match;
-      const label = alt.trim() || "图片";
-      return /^https?:\/\//i.test(target) ? `[${label}](${target})` : `🖼️ ${label}（${target}）`;
+      const label = alt.trim() || "Image";
+      return /^https?:\/\//i.test(target) ? `[${label}](${target})` : `🖼️ ${label} (${target})`;
     })).join("");
 }

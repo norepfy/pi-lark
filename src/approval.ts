@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { WorkspaceError } from "./oauth.ts";
-import type { BotTransport } from "./types.ts";
+import { DeliveryError, type BotTransport } from "./types.ts";
 
 const lifetime = 120_000;
 type Decision = "confirm" | "cancel" | "expired" | "aborted";
@@ -25,7 +25,7 @@ function card(request: Approval, status: string, id?: string): object {
     body: { elements: [
       { tag: "div", text: plain(request.details) },
       { tag: "div", text: plain(status) },
-      ...(id ? [button(request.button, "confirm"), button("取消", "cancel")] : []),
+      ...(id ? [button(request.button, "confirm"), button("Cancel", "cancel")] : []),
     ] },
   };
 }
@@ -47,13 +47,16 @@ export class ApprovalCards {
 
   async run(transport: BotTransport, request: Approval, signal: AbortSignal,
     execute: () => Promise<{ text: string; status: string }>): Promise<string> {
-    if (!transport.sendCard) throw new WorkspaceError("当前聊天无法发送确认卡片，未执行。");
+    if (!transport.sendCard) throw new WorkspaceError("Confirmation cards are unavailable in this chat. No action taken.");
     signal.throwIfAborted();
     const id = randomUUID();
-    const message = await transport.sendCard(request.chat, card(request, "仅发起人可确认，2 分钟内有效。", id), request.replyTo)
-      .catch(() => { throw new WorkspaceError("确认卡片发送失败，未执行。"); });
-    if (!message) throw new WorkspaceError("未收到确认卡片 ID，未执行。");
-    let status = "已中断，未执行。";
+    const message = await transport.sendCard(request.chat, card(request, "Only the requester can confirm, within 2 minutes.", id), request.replyTo)
+      .catch(error => {
+        const reason = error instanceof DeliveryError ? error.message + " " : "";
+        throw new WorkspaceError("Could not send the confirmation card. " + reason + "No action taken.");
+      });
+    if (!message) throw new WorkspaceError("No confirmation card ID received. No action taken.");
+    let status = "Interrupted. No action taken.";
     try {
       const deadline = Date.now() + lifetime;
       const decision = await new Promise<Decision>(resolve => {
@@ -70,12 +73,12 @@ export class ApprovalCards {
         if (signal.aborted) abort();
       });
       if (decision !== "confirm") {
-        if (decision === "cancel") status = "已取消，未执行。";
-        if (decision === "expired") status = "确认已超时，未执行。";
+        if (decision === "cancel") status = "Cancelled. No action taken.";
+        if (decision === "expired") status = "Confirmation timed out. No action taken.";
         throw new WorkspaceError(status);
       }
       signal.throwIfAborted();
-      status = "未能确认操作结果，请核对后再操作。";
+      status = "Outcome unknown. Check the result before proceeding.";
       const result = await execute();
       status = result.status;
       return result.text;

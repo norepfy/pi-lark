@@ -14,7 +14,7 @@ export function isMissing(error: unknown): boolean {
 export async function privateDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
   const stat = await lstat(path);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`目录不安全，已拒绝访问：${path}`);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe directory. Access denied: ${path}`);
   if ((stat.mode & 0o777) !== 0o700) await chmod(path, 0o700);
 }
 
@@ -22,7 +22,7 @@ async function privateHandle(path: string, repairPermissions: boolean) {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error(`私有文件无效或过大：${path}`);
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error(`Invalid or oversized private file: ${path}`);
     if (repairPermissions && (stat.mode & 0o777) !== 0o600) await handle.chmod(0o600);
     return handle;
   } catch (error) { await handle.close(); throw error; }
@@ -32,7 +32,7 @@ export async function readPrivateJson(path: string, repairPermissions = true): P
   const handle = await privateHandle(path, repairPermissions);
   try {
     try { return JSON.parse(await handle.readFile("utf8")); }
-    catch { throw new Error(`私有文件的 JSON 格式无效：${path}`); }
+    catch { throw new Error(`Invalid JSON in private file: ${path}`); }
   } finally { await handle.close(); }
 }
 
@@ -54,7 +54,7 @@ export function isUserOpenId(value: unknown): value is string {
 
 function validateAdminId(value: unknown): string | undefined {
   if (value === undefined || isUserOpenId(value)) return value;
-  throw new Error("机器人配置无效：adminId 必须是用户 open_id。");
+  throw new Error("Invalid bot configuration: adminId must be a user open_id.");
 }
 
 export function validateCredentials(value: unknown) {
@@ -63,7 +63,7 @@ export function validateCredentials(value: unknown) {
     (c.brand !== "feishu" && c.brand !== "lark") ||
     typeof c.appId !== "string" || !/^cli_[a-zA-Z0-9_-]+$/.test(c.appId) ||
     typeof c.appSecret !== "string" || !c.appSecret.trim() || c.appSecret.length > 4096) {
-    throw new Error("机器人配置无效：请检查品牌、以 cli_ 开头的 App ID 和 App Secret。");
+    throw new Error("Invalid bot configuration: check the brand, App ID starting with cli_, and App Secret.");
   }
   return { brand: c.brand, appId: c.appId, appSecret: c.appSecret } as const;
 }
@@ -71,14 +71,14 @@ export function validateCredentials(value: unknown) {
 export function validateConfig(value: unknown): BotConfig {
   const credentials = validateCredentials(value);
   const c = value as Partial<Record<keyof BotConfig, unknown>>;
-  if (c.version !== 2) throw new Error("机器人配置无效：仅支持 version 2。请先备份并移走旧 config.json，再执行 /lark link。");
+  if (c.version !== 2) throw new Error("Invalid bot configuration: only version 2 is supported. Back up and move the old config.json, then run /lark link.");
   const adminId = validateAdminId(c.adminId);
   if (c.groups !== undefined && (!Array.isArray(c.groups) ||
     c.groups.some((id) => typeof id !== "string" || !/^oc_[A-Za-z0-9_-]{1,125}$/.test(id)))) {
-    throw new Error("机器人配置无效：groups 必须是群聊 ID 数组。");
+    throw new Error("Invalid bot configuration: groups must be an array of group chat IDs.");
   }
   if (!Array.isArray(c.allowlist) || c.allowlist.some((user) => typeof user !== "string" || !user || user.length > 256)) {
-    throw new Error("机器人配置无效：allowlist 必须是用户 ID 字符串数组。");
+    throw new Error("Invalid bot configuration: allowlist must be an array of user ID strings.");
   }
   const pushTarget = c.pushTarget === null ? null : validatePushTarget(c.pushTarget);
   return {
@@ -94,7 +94,7 @@ export function validateConfig(value: unknown): BotConfig {
 async function checkStateDirs(stateDir: string): Promise<void> {
   for (const dir of [dirname(stateDir), stateDir]) {
     const stat = await lstat(dir);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`配置目录不安全，已拒绝访问：${dir}`);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe configuration directory. Access denied: ${dir}`);
   }
 }
 
@@ -103,25 +103,25 @@ export async function loadConfig(stateDir: string): Promise<BotConfig | undefine
 }
 
 /** Read config.json and its fingerprint from the same file descriptor/version. */
-export async function readConfigSnapshot(stateDir: string): Promise<{ config: BotConfig; fingerprint: string } | undefined> {
+export async function readConfigSnapshot(stateDir: string, repairPermissions = true): Promise<{ config: BotConfig; fingerprint: string } | undefined> {
   const path = join(stateDir, "config.json");
   try { await checkStateDirs(stateDir); }
   catch (error) { if (isMissing(error)) return undefined; throw error; }
   for (let attempt = 0; attempt < 3; attempt++) {
     let handle;
-    try { handle = await privateHandle(path, true); }
+    try { handle = await privateHandle(path, repairPermissions); }
     catch (error) { if (isMissing(error)) return undefined; throw error; }
     try {
       const before = await handle.stat(), raw = await handle.readFile("utf8"), after = await handle.stat();
       if (before.dev !== after.dev || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs ||
         before.size !== after.size || Buffer.byteLength(raw) !== after.size) continue;
       let parsed: unknown;
-      try { parsed = JSON.parse(raw); } catch { throw new Error(`私有文件的 JSON 格式无效：${path}`); }
+      try { parsed = JSON.parse(raw); } catch { throw new Error(`Invalid JSON in private file: ${path}`); }
       const config = validateConfig(parsed);
       return { config, fingerprint: `${after.dev}:${after.ino}:${after.mtimeMs}:${after.size}` };
     } finally { await handle.close(); }
   }
-  throw new Error("配置文件持续变化，无法读取一致快照。");
+  throw new Error("Configuration kept changing. Could not read a consistent snapshot.");
 }
 
 function validatePushTarget(value: unknown): PushTarget {
@@ -130,7 +130,7 @@ function validatePushTarget(value: unknown): PushTarget {
     typeof target.appId !== "string" || !target.appId ||
     typeof target.chatId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(target.chatId) ||
     (target.chatType !== "p2p" && target.chatType !== "group")) {
-    throw new Error("机器人配置无效：pushTarget 格式无效：请检查 appId、chatId 和 chatType。");
+    throw new Error("Invalid bot configuration: check pushTarget appId, chatId and chatType.");
   }
   return { version: 1, appId: target.appId, chatId: target.chatId, chatType: target.chatType,
     setBy: typeof target.setBy === "string" ? target.setBy : "",
@@ -141,11 +141,11 @@ export const STATE_DIR_NAME = "lark";
 
 async function ensureIgnore(parent: string): Promise<void> {
   await mkdir(parent, { recursive: true });
-  if ((await lstat(parent)).isSymbolicLink()) throw new Error("项目配置目录不能是符号链接。");
+  if ((await lstat(parent)).isSymbolicLink()) throw new Error("The project configuration directory cannot be a symlink.");
   const ignore = join(parent, ".gitignore");
   let content = "";
   try {
-    if ((await lstat(ignore)).isSymbolicLink()) throw new Error("项目配置目录中的 .gitignore 不能是符号链接。");
+    if ((await lstat(ignore)).isSymbolicLink()) throw new Error("The project .gitignore in the configuration directory cannot be a symlink.");
     content = await readFile(ignore, "utf8");
   } catch (error) { if (!isMissing(error)) throw error; }
   const pattern = `/${STATE_DIR_NAME}/`;
@@ -160,7 +160,7 @@ async function ensureIgnore(parent: string): Promise<void> {
 export async function prepareState(cwd: string, configDirName: string): Promise<string> {
   const parent = join(cwd, configDirName);
   await mkdir(parent, { recursive: true });
-  if ((await lstat(parent)).isSymbolicLink()) throw new Error("项目配置目录不能是符号链接。");
+  if ((await lstat(parent)).isSymbolicLink()) throw new Error("The project configuration directory cannot be a symlink.");
   await ensureIgnore(parent);
   const dir = join(parent, STATE_DIR_NAME);
   await privateDir(dir);
@@ -223,7 +223,7 @@ async function withConfigLock<T>(stateDir: string, fn: () => Promise<T>): Promis
           continue;
         } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
       }
-      if (Date.now() > deadline) throw new Error("配置更新繁忙，请稍后重试。");
+      if (Date.now() > deadline) throw new Error("Configuration is busy. Try again later.");
       await sleep(5 + Math.floor(Math.random() * 15));
     }
     return await fn();
@@ -248,7 +248,7 @@ async function cleanupStaleTemps(stateDir: string): Promise<void> {
 export async function updateConfig(stateDir: string, mutate: (config: BotConfig) => void): Promise<BotConfig> {
   return withConfigLock(stateDir, async () => {
     const current = await loadConfig(stateDir);
-    if (!current) throw new Error("机器人配置不存在，请先连接机器人。");
+    if (!current) throw new Error("Bot configuration missing. Connect the bot first.");
     const draft = structuredClone(current);
     mutate(draft);
     const next = validateConfig(draft);
@@ -332,6 +332,8 @@ export async function inspectLock(stateDir: string): Promise<{ state: "none" | "
   } catch (error) { return { state: isMissing(error) ? "none" : "invalid" }; }
 }
 
+export class ControllerBusy extends Error {}
+
 /** Atomically claim the project; recover only a provably dead owner under a recovery mutex. */
 export async function acquireLock(stateDir: string): Promise<(() => Promise<void>) & { token: string }> {
   const path = join(stateDir, "controller.lock");
@@ -344,25 +346,25 @@ export async function acquireLock(stateDir: string): Promise<(() => Promise<void
   try { await claim(); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    if ((await inspectLock(stateDir)).state !== "stale") throw new Error("此项目已有正在运行或身份未确认的 Lark 控制端，请检查 owner 会话。");
+    if ((await inspectLock(stateDir)).state !== "stale") throw new ControllerBusy("Lark controller already running or ownership unverified. Check the owner session.");
     const mutex = join(stateDir, "controller.recovery");
     try { await mkdir(mutex, { mode: 0o700 }); }
-    catch { throw new Error("正在恢复控制端，或恢复状态无法确认；请稍后重试或手动检查。"); }
+    catch { throw new ControllerBusy("Controller recovery in progress or unverified. Try again later or inspect it manually."); }
     try {
       const before = await lstat(path);
       if (!before.isFile() || before.isSymbolicLink() || before.uid !== process.getuid?.() ||
-        (before.mode & 0o777) !== 0o600) throw new Error("控制端锁文件不安全，请手动检查。");
+        (before.mode & 0o777) !== 0o600) throw new Error("Unsafe controller lock file. Inspect it manually.");
       const record = await readPrivateJson(path, false) as Lock;
-      if ((await inspectLock(stateDir)).state !== "stale") throw new Error("恢复期间控制端 owner 已变化，请重新检查。");
+      if ((await inspectLock(stateDir)).state !== "stale") throw new Error("Controller owner changed during recovery. Check again.");
       const after = await lstat(path);
-      if (before.ino !== after.ino || before.dev !== after.dev) throw new Error("恢复期间控制端锁文件已变化，请重新检查。");
+      if (before.ino !== after.ino || before.dev !== after.dev) throw new Error("Controller lock file changed during recovery. Check again.");
       const endpointPath = join(stateDir, "push-endpoint.json");
       try {
         const entry = await lstat(endpointPath);
         if (!entry.isFile() || entry.isSymbolicLink() || entry.uid !== process.getuid?.() ||
-          (entry.mode & 0o777) !== 0o600) throw new Error("控制端端点文件不安全，请手动检查。");
+          (entry.mode & 0o777) !== 0o600) throw new Error("Unsafe controller endpoint file. Inspect it manually.");
         const endpoint = await readPrivateJson(endpointPath, false) as Endpoint;
-        if (endpoint.ownerToken !== record.token) throw new Error("无法确认控制端端点的身份，请手动检查。");
+        if (endpoint.ownerToken !== record.token) throw new Error("Could not verify controller endpoint ownership. Inspect it manually.");
         await unlink(endpointPath);
       } catch (e) { if (!isMissing(e)) throw e; }
       await unlink(path);

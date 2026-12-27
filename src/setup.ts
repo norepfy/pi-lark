@@ -26,20 +26,20 @@ export async function requestBotPermissions(ctx: ExtensionContext, config: Regis
     }
     const deadline = setTimeout(finish, 180_000);
     signal.addEventListener("abort", finish, { once: true });
-    let text = "正在获取飞书 / Lark 授权二维码…";
+    let text = "Getting the Feishu / Lark authorization QR code…";
     void registerBot({ brand: config.brand, appId: config.appId, scopes: missing, signal: controller.signal,
       onUrl(url, expiresIn) {
         if (controller.signal.aborted) return;
-        text = `请应用管理员扫码确认权限，按需审批或发布：${missing.join(", ")} · 二维码有效期 ${expiresIn}s（本界面最多等待 3 分钟）\n${renderQrCode(url)}\n二维码显示不全时打开：\n${url}`;
+        text = `Ask the app administrator to scan, grant permissions, approve or publish as needed: ${missing.join(", ")} · QR code expires in ${expiresIn}s (this screen waits up to 3 minutes)\n${renderQrCode(url)}\nIf the QR code is clipped, open:\n${url}`;
         tui.requestRender();
       },
     }).then(() => {
       if (controller.signal.aborted) return;
-      text = "扫码流程已完成，正在核对权限。";
+      text = "Scan complete. Checking permissions.";
       void check();
     }).catch(() => {
       if (controller.signal.aborted) return;
-      text = "扫码流程失败、被拒绝或已过期；仍可手动授权并复查，按 Esc 返回。";
+      text = "Scan failed, declined or expired. You can grant permissions manually and recheck. Press Esc to go back.";
       tui.requestRender();
     });
     async function check() {
@@ -60,8 +60,8 @@ export async function requestBotPermissions(ctx: ExtensionContext, config: Regis
     if (signal.aborted) queueMicrotask(finish);
     return {
       render(width: number) {
-        const status = remaining ? "等待授权生效" : "暂时无法查询权限";
-        return new Text(`${text}\n${status} · 每 5 秒复查，最多 3 分钟 · Enter 立即复查 · Esc 稍后处理`, 0, 0).render(width);
+        const status = remaining ? "Waiting for permissions" : "Permission check unavailable";
+        return new Text(`${text}\n${status} · Rechecking every 5 seconds for up to 3 minutes · Enter to check now · Esc for later`, 0, 0).render(width);
       },
       invalidate() {},
       handleInput(data: string) {
@@ -85,7 +85,7 @@ export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Pr
       signal.removeEventListener("abort", abort);
       done(value);
     };
-    let text = "正在获取飞书 / Lark 二维码… · Esc 取消";
+    let text = "Getting the Feishu / Lark QR code… · Esc to cancel";
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) { abort(); }
     else void registerBot({ brand: "feishu", signal: controller.signal,
@@ -93,7 +93,7 @@ export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Pr
       allowExistingApp: true,
       onUrl(url, expiresIn) {
         if (finished) return;
-        text = `用飞书 / Lark 扫码创建或连接机器人 · ${expiresIn}s · Esc 取消\n首次绑定时扫码账号将成为管理员，请勿分享二维码或链接。\n${renderQrCode(url)}\n若二维码显示不全，请加宽终端或打开：\n${url}`;
+        text = `Scan with Feishu / Lark to create or connect a bot · ${expiresIn}s · Esc to cancel\nThe first account to scan becomes the administrator. Do not share the QR code or link.\n${renderQrCode(url)}\nIf clipped, widen the terminal or open:\n${url}`;
         tui.requestRender();
       },
     }).then((result) => {
@@ -102,7 +102,7 @@ export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Pr
       finish(result);
     }).catch(() => {
       if (finished) return;
-      text = "授权失败、被拒绝或已过期。按 Esc 返回并重新扫码。";
+      text = "Authorization failed, declined or expired. Press Esc to go back and scan again.";
       tui.requestRender();
     });
     return {

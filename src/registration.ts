@@ -93,10 +93,10 @@ export class PermissionPolicyError extends Error {
   readonly stage: PermissionFailure["stage"];
   constructor(config: Pick<RegisteredBot, "brand" | "appId">, stage: PermissionFailure["stage"]) {
     const url = `https://${OPEN_DOMAINS[config.brand]}/app/${encodeURIComponent(config.appId)}`;
-    const action = stage === "token" ? "获取应用访问令牌" : "查询应用权限";
+    const action = stage === "token" ? "App access token request" : "App permission check";
     const accountHint = config.brand === "feishu" && stage === "token"
-      ? "若使用豆包账号登录，请切换到所属组织的飞书账号。" : "请核对登录账号和所属组织。";
-    super(`${action}失败（21001），可能与账号或访问策略有关，已暂停自动重试。\n${accountHint}确认后执行 /lark link 重新扫码。\n请应用管理员打开 ${url} 检查应用状态和安全设置；若仍失败，请联系管理员或官方支持并提供错误码 21001 和 App ID，无需提供 App Secret。`);
+      ? "If you signed in with a Doubao account, switch to your organization's Feishu account." : "Check your account and organization.";
+    super(`${action} failed (21001). This may be an account or access policy issue. Automatic retries paused.\n${accountHint} Then run /lark link to scan again.\nAsk the app administrator to check app status and security settings at ${url}. If the issue persists, contact your administrator or support with code 21001 and the App ID. Do not share the App Secret.`);
     this.stage = stage;
   }
 }

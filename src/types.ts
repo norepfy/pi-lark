@@ -2,7 +2,7 @@ export const MAX_PROMPT_BYTES = 64_000;
 export const MAX_PUSH_BYTES = 64_000;
 
 export class CardUpdateRateLimit extends Error {
-  constructor() { super("Lark 接口限制了卡片更新频率。"); }
+  constructor() { super("Lark rate-limited card updates."); }
 }
 
 export interface BotCommandConfig {
@@ -91,17 +91,26 @@ export interface WorkspaceCommand {
   userScopes?: string[];
 }
 
+/** Only these sanitized details may cross from the transport to the tool. */
+export class DeliveryError extends Error {
+  readonly uncertain: boolean;
+  constructor(message: string, uncertain = false) {
+    super(message);
+    this.uncertain = uncertain;
+  }
+}
+
 export interface ChatReply { text?: string; path?: string; name?: string }
 
 // One text card, optionally preceded by one file. Never truncate a reply.
 export function checkReply({ text, path, name }: ChatReply): string | undefined {
-  if (text === undefined && path === undefined) return "请提供文字或文件路径。";
+  if (text === undefined && path === undefined) return "Provide text or a file path.";
   if (text !== undefined && (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > 12_000))
-    return "文字不能为空或超过 12,000 字节。";
+    return "Text must be nonempty and at most 12,000 bytes.";
   if (path !== undefined && (typeof path !== "string" || !path.trim() || path.length > 4096))
-    return "请提供有效的文件路径。";
+    return "Provide a valid file path.";
   if (name !== undefined && (!path || typeof name !== "string" || !name.trim() || name.length > 240))
-    return "文件名必须和文件路径一起提供，最多 240 个字符。";
+    return "A file name requires a path and must be at most 240 characters.";
 }
 
 export type WorkerRequest<Origin = { senderId: string; chatId?: string }> =
@@ -126,7 +135,7 @@ export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType"> & {
 export interface ConversationWorker {
   isConnected?(): boolean;
   /** Resolves on Pi handoff, not completion. The sink receives chat-wide output until replaced/closed. */
-  run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender, userText?: string): Promise<void>;
+  run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void>;
   /** Abort the current Pi operation without opening a new pane. */
   interrupt?(): Promise<void>;
   revokeReplies?(userId?: string): void;

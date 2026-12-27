@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { privateDir, STATE_DIR_NAME, writePrivateJson } from "./storage.ts";
+import { isManagementQuery } from "./management.ts";
 import { checkReply, MAX_PUSH_BYTES } from "./types.ts";
 import type { BotConfig, ConversationWorker, ModelSpec, Sender, WorkerEvent, WorkerFactory, WorkerRequest, WorkerResponse } from "./types.ts";
 
@@ -36,7 +37,7 @@ function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined 
   const senderId = sender?.userId;
   if (message.action === "manage" && sender?.management && typeof message.operation === "string") {
     const { management, userId, chatId } = sender;
-    delete sender.management;
+    if (!isManagementQuery(message.operation)) delete sender.management;
     return { action: "manage", operation: message.operation, senderId: userId, chatId, management };
   }
   if (message.action === "admin-dm") {
@@ -129,8 +130,6 @@ class PaneWorker implements ConversationWorker {
   private onEvent?: (event: WorkerEvent) => void;
   // Only a controller-issued delivery can identify a sender in a shared chat.
   private readonly senders = new Map<string, Sender & { repliesStopped?: boolean }>();
-  // Continuity is limited to consecutive plain inputs in the same authenticated DM.
-  private lastInput?: { chat: string; id: string };
   // A reply grant survives release of the initiating turn, not the pane.
   private readonly replies = new Map<string, { sender: Sender; until: number }>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
@@ -246,13 +245,12 @@ class PaneWorker implements ConversationWorker {
     });
   }
 
-  async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender, userText?: string): Promise<void> {
+  async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void> {
     signal?.throwIfAborted();
     this.onEvent = onEvent;
-    await this.deliver({ type: "prompt", text, sender, userText });
+    await this.deliver({ type: "prompt", text, sender });
   }
   revokeReplies(userId?: string): void {
-    if (!userId || userId === this.userId) this.lastInput = undefined;
     for (const [token, grant] of this.replies)
       if (!userId || grant.sender.userId === userId) this.replies.delete(token);
     // Revoke late defers without breaking workspace identity on queued inputs.
@@ -263,7 +261,7 @@ class PaneWorker implements ConversationWorker {
     this.revokeReplies();
     return this.deliver({ type: "abort" });
   }
-  private async deliver(payload: { type: "prompt" | "abort"; text?: string; userText?: string; sender?: Sender }): Promise<void> {
+  private async deliver(payload: { type: "prompt" | "abort"; text?: string; sender?: Sender }): Promise<void> {
     if (!this.isConnected()) throw new Error("Pi worker is not connected");
     const { sender } = payload;
     const id = randomBytes(12).toString("hex");
@@ -271,23 +269,18 @@ class PaneWorker implements ConversationWorker {
       if (this.senders.size >= 256) this.senders.delete(this.senders.keys().next().value!);
       this.senders.set(id, { ...sender });
     }
-    const plain = sender?.chatType === "p2p" && sender.userId === this.userId &&
-      sender.userId === this.options.adminId && payload.userText && payload.userText === payload.text;
-    const previous = plain && this.lastInput?.chat === sender.chatId ? this.lastInput.id : undefined;
-    this.lastInput = plain ? { chat: sender.chatId, id } : undefined;
     let timer: NodeJS.Timeout | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
         this.deliveries.set(id, { resolve, reject });
         timer = setTimeout(() => reject(new Error("Pi worker handoff timed out; delivery is uncertain, not retried")), 10_000);
         const origin = sender && { userId: sender.userId, chatId: sender.chatId, chatType: sender.chatType };
-        this.socket!.write(`${JSON.stringify({ ...payload, sender: origin, id, previous })}\n`, (error) => {
+        this.socket!.write(`${JSON.stringify({ ...payload, sender: origin, id })}\n`, (error) => {
           if (error) reject(new Error("Pi worker handoff failed; delivery is uncertain, not retried"));
         });
       });
     } catch (error) {
       this.senders.delete(id);
-      if (this.lastInput?.id === id) this.lastInput = undefined;
       throw error;
     } finally { clearTimeout(timer); this.deliveries.delete(id); }
   }
@@ -327,7 +320,7 @@ class PaneWorker implements ConversationWorker {
     if (typeof message.id !== "string" || !message.id || this.requests.has(message.id)) return;
     const controller = new AbortController();
     this.requests.set(message.id, { controller, deliveryId: message.deliveryId });
-    let response: WorkerResponse = { ok: false, text: "控制端不支持该请求。" };
+    let response: WorkerResponse = { ok: false, text: "The controller does not support this request." };
     try {
       let request: WorkerRequest | undefined;
       if (message.action === "resume") {
@@ -342,10 +335,10 @@ class PaneWorker implements ConversationWorker {
         if (!sender?.repliesStopped || message.action === "workspace") request = parseRequest(message, sender);
       }
       if (!request && message.action === "manage")
-        response = { ok: false, text: "请由管理员在原聊天单独发送新的纯文本请求。" };
+        response = { ok: false, text: "Ask the administrator to send a new, standalone text request in the original chat." };
       if (request && this.options.onRequest) response = await this.options.onRequest(this.userId, request,
         AbortSignal.any([controller.signal, this.abort.signal]));
-    } catch { response = { ok: false, text: "控制端处理请求失败。" }; }
+    } catch { response = { ok: false, text: "The controller could not process the request." }; }
     finally { this.requests.delete(message.id); }
     const socket = this.socket;
     if (socket && !socket.destroyed && !socket.writableEnded) {
