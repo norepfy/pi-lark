@@ -1,3 +1,9 @@
+## [0.8.0]
+
+- Bot management uses model-selected operations instead of fixed phrases. Ask in your own words for help, the current push target, access or push changes; changes still require confirmation on a card.
+- Project-wide push disabling is separate from stopping pushes to the current chat.
+- Interface messages are in English. Reconnect and setup prompts default to Cancel, and setup and locking races are handled safely.
+
 ## [0.7.0]
 
 - `lark_reply` 取代 `lark_send_file`：向当前私聊或群聊发送文件，也可在回合结束后主动发送文字和附件。正常对话仍自动回复，不使用全局推送目标。
