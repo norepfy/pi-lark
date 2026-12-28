@@ -70,7 +70,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     };
     const timeout = payload.action === "workspace" ? 24 * 60_000
       : payload.action === "reply" && payload.path ? 300_000
-      : payload.action === "reply" || payload.action === "manage" || payload.action === "resume" || (payload.action === "admin-dm" && payload.preview) ? 150_000 : REQUEST_TIMEOUT_MS;
+      : payload.action === "reply" || payload.action === "manage" || payload.action === "resume" || (payload.action === "entry" && payload.preview) ? 150_000 : REQUEST_TIMEOUT_MS;
     const timer = setTimeout(cancel, timeout);
     requests.set(id, (response) => {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
@@ -181,7 +181,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   if (socketPath) pi.registerTool({
     name: "lark_manage",
     label: "Lark Bot Settings",
-    description: "Admin only. Read project push settings (target-status) or management help (help). Change settings only on a direct, unambiguous request, not discussion, quotes, hypotheticals or one-off updates. set-here replaces the project's only push target; stop-here affects this chat only. Use clear-target only for explicit project-wide removal, even if the destination is elsewhere. User = one real mention or open_id in this message; group = this entire group. Changes await the sender's card confirmation. Report the actual result.",
+    description: "Admin only. Read project push settings (target-status) or management help (help). Change settings only on a direct, unambiguous request, not discussion, quotes, hypotheticals or one-off updates. set-here replaces the project's only push target; stop-here affects this chat only. Use clear-target only for explicit project-wide removal, even if the destination is elsewhere. allow-user and deny-user apply to ALL real user mentions or ALL open_ids in this message. If targets need different actions or any are incidental, ask for separate messages. Group = this entire group. Changes await the sender's card confirmation. Report the actual result.",
     promptSnippet: "Inspect or change Lark push settings and bot access; management help",
     promptGuidelines: ["For Lark bot access or push settings use lark_manage, never a verbal promise or file edit. Ask if the change or scope is unclear."],
     parameters: Type.Object({
@@ -218,47 +218,45 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (!socketPath || !runId || !token) {
       ctx.ui.notify(t.reopen, "error"); ctx.shutdown(); return;
     }
-    if (process.env.PI_LARK_ADMIN_DM === "1") {
-      // Generic session entrance. Bind the request before any asynchronous
-      // authorization. A deferred sink never inherits tool or sender rights.
-      pi.events.emit("pi:session-entry", {
-        ctx: eventCtx,
-        current() {
-          const id = deliveryId;
-          if (!forwardReply || !id) throw Error("An active admin DM is required.");
-          function check() {
-            if (id !== deliveryId || stopping || !forwardReply)
-              throw Error("The DM turn has ended.");
-          }
-          return {
-            signal: continuations.signal,
-            async authorize(preview?: string, signal?: AbortSignal) {
-              check();
-              signal?.throwIfAborted();
-              const result = await request({ action: "admin-dm", deliveryId: id, preview }, signal);
-              signal?.throwIfAborted();
-              check();
+    // Generic session entrance. Bind the request before any asynchronous
+    // authorization. A deferred sink never inherits tool or sender rights.
+    pi.events.emit("pi:session-entry", {
+      ctx: eventCtx,
+      current() {
+        const id = deliveryId;
+        if (!forwardReply || !id) throw Error("An active Lark message is required.");
+        function check() {
+          if (id !== deliveryId || stopping || !forwardReply)
+            throw Error("The Lark turn has ended.");
+        }
+        return {
+          signal: continuations.signal,
+          async authorize(preview?: string, signal?: AbortSignal) {
+            check();
+            signal?.throwIfAborted();
+            const result = await request({ action: "entry", deliveryId: id, preview }, signal);
+            signal?.throwIfAborted();
+            check();
+            if (!result.ok) throw Error(result.text);
+          },
+          receipt(summary: string) {
+            check();
+            receipts.add(summary);
+            emit({ type: "progress", text: summary });
+          },
+          defer() {
+            check();
+            const token = randomBytes(16).toString("hex");
+            send({ type: "defer", id: token, deliveryId: id });
+            return async (text: string, signal: AbortSignal) => {
+              signal.throwIfAborted();
+              const result = await request({ action: "resume", token, text }, signal);
               if (!result.ok) throw Error(result.text);
-            },
-            receipt(summary: string) {
-              check();
-              receipts.add(summary);
-              emit({ type: "progress", text: summary });
-            },
-            defer() {
-              check();
-              const token = randomBytes(16).toString("hex");
-              send({ type: "defer", id: token, deliveryId: id });
-              return async (text: string, signal: AbortSignal) => {
-                signal.throwIfAborted();
-                const result = await request({ action: "resume", token, text }, signal);
-                if (!result.ok) throw Error(result.text);
-              };
-            },
-          };
-        },
-      });
-    }
+            };
+          },
+        };
+      },
+    });
     socket = createConnection(socketPath); socket.setEncoding("utf8");
     socket.on("connect", () => { send({ type: "hello", runId, token }); send({ type: "ready" }); });
     socket.on("data", receive);

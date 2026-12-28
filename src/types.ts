@@ -117,7 +117,7 @@ export function checkReply({ text, path, name }: ChatReply): string | undefined 
 
 export type WorkerRequest<Origin = { senderId: string; chatId?: string }> =
   | ({ action: "manage"; operation: string; management?: IncomingMessage } & Origin)
-  | ({ action: "admin-dm"; preview?: string; replyText?: string } & Origin)
+  | ({ action: "entry"; preview?: string; replyText?: string } & Origin)
   | ({ action: "workspace" } & WorkspaceCommand & Origin)
   | { action: "push"; text: string }
   | ({ action: "reply" } & ChatReply & Partial<Origin>);

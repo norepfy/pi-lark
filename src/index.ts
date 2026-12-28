@@ -421,7 +421,7 @@ export default function larkBot(pi: ExtensionAPI): void {
           });
           // Worker requests cannot change management settings.
           let served: BotController | undefined;
-          const workers = new HerdrWorkers({ cwd, stateDir, appId: config.appId, brand: config.brand, adminId: config.adminId,
+          const workers = new HerdrWorkers({ cwd, stateDir, appId: config.appId, brand: config.brand,
             model: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
             locale: () => served?.locale,
             thinkingLevel: pi.getThinkingLevel(),

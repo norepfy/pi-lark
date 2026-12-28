@@ -353,15 +353,14 @@ export class BotController {
     if (changed) this.workspace.clear();
     for (const [key, channel] of this.channels) {
       const { groupId, replies } = channel;
-      const groupRevoked = groupId && previous.groups?.includes(groupId) && !config.groups?.includes(groupId);
       const hadAccess = replies.size > 0;
       for (const userId of replies.keys()) {
-        if (!this.isAllowed(userId, groupId, config) || (userId === previous.adminId && userId !== config.adminId)) {
+        if (!this.isAllowed(userId, groupId, config)) {
           replies.delete(userId);
           channel.worker.revokeReplies?.(userId);
         }
       }
-      if (changed || groupRevoked || (hadAccess && !replies.size)) {
+      if (changed || (hadAccess && !replies.size)) {
         this.disableReplies(key, true);
         channel.output.close();
         this.channels.delete(key);
@@ -584,10 +583,12 @@ export class BotController {
         case "allow": case "deny": {
           const group = intent.scope === "group";
           if (group && (message.chatType !== "group" || message.chatId !== intent.id)) throw new Error("Group chat mismatch.");
-          if (!group && intent.id === current.adminId) throw new WorkspaceError("You cannot change the administrator in chat.");
+          if (!group && intent.ids.includes(message.userId)) throw new WorkspaceError("You cannot change the administrator in chat.");
           const key = group ? "groups" : "allowlist";
           const subjects = new Set(current[key]);
-          if (intent.action === "allow") subjects.add(intent.id); else subjects.delete(intent.id);
+          for (const id of group ? [intent.id] : intent.ids) {
+            if (intent.action === "allow") subjects.add(id); else subjects.delete(id);
+          }
           current[key] = [...subjects].sort();
           break;
         }
@@ -736,40 +737,41 @@ export class BotController {
   /** A worker can propose a change, but cannot supply its origin or approve it. */
   async handleWorkerRequest(key: string, request: WorkerRequest, signal = new AbortController().signal): Promise<WorkerResponse> {
     if (!this.active) return { ok: false, text: "The Lark bot is not listening." };
-    if (request.action === "workspace" || request.action === "admin-dm" || request.action === "manage") {
-      const chat = this.channels.get(key)?.chatId, { config, transport } = this.options;
+    if (request.action === "workspace" || request.action === "entry" || request.action === "manage") {
+      const channel = this.channels.get(key), chat = channel?.chatId, { config, transport } = this.options;
       const t = ui(config.locale);
       const group = key.startsWith("group:");
       if (!chat || (group ? key !== "group:" + chat : key !== request.senderId))
-        return { ok: false, text: "Workspace identity does not match this session." };
-      const requiresAdmin = request.action !== "workspace";
-      if (requiresAdmin && (request.chatId !== chat || request.senderId !== config.adminId ||
-          (request.action === "admin-dm" && group)))
+        return { ok: false, text: "Sender or chat does not match this session." };
+      const requiresAdmin = request.action === "manage";
+      if (request.action !== "workspace" && request.chatId !== chat)
+        return { ok: false, text: "Chat does not match this session." };
+      if (requiresAdmin && request.senderId !== config.adminId)
         return { ok: false, text: "Administrator or chat requirements not met." };
       const call = new AbortController();
       const groupId = group ? chat : undefined;
       const active = AbortSignal.any([signal, call.signal]);
       const check = async () => {
         await this.syncConfig();
-        active.throwIfAborted();
         const current = this.options.config;
-        if (!this.active || this.channels.get(key)?.chatId !== chat || config.appSecret !== current.appSecret ||
+        if (active.aborted || !this.active || this.channels.get(key) !== channel || config.appSecret !== current.appSecret ||
+            (request.action === "entry" && !channel.replies.has(request.senderId)) ||
             config.brand !== current.brand || (requiresAdmin && request.senderId !== current.adminId) || !this.isAllowed(request.senderId, groupId))
           throw new WorkspaceError("Session or permissions changed. Please start the task again.");
       };
       this.senderCalls.set(call, { key, senderId: request.senderId, groupId, requiresAdmin });
       try {
-        if (!requiresAdmin) return await this.workspace.run(config, transport, key, chat, request, check, active);
+        if (request.action === "workspace") return await this.workspace.run(config, transport, key, chat, request, check, active);
         await check();
         if (request.action === "manage") {
           const source = request.management;
           const change = source && resolveManagement(source, request.operation);
           if (!source || !change || source.userId !== request.senderId || source.chatId !== chat || conversationKey(source) !== key)
-            throw new WorkspaceError("Could not verify the target. Send a separate text message specifying this chat, the entire group or one real @mention.");
+            throw new WorkspaceError("Could not verify the target. Send a separate text message specifying this chat, the entire group, or the users to change together (real @mentions or complete open_ids).");
           if (change.action === "help")
-            return { ok: true, text: "Send a separate request to grant access to @someone, allow or revoke access for this group, push future updates here, or clear the push target." };
+            return { ok: true, text: "Send a separate request to grant access to one or more @mentioned users, allow or revoke access for this group, push future updates here, or clear the push target." };
           if (change.action === "target-status") return { ok: true, text: this.describeTarget() };
-          if ("scope" in change && change.id === request.senderId)
+          if ("scope" in change && change.scope === "user" && change.ids.includes(request.senderId))
             throw new WorkspaceError("You cannot change the administrator in chat.");
           const target = this.pushTarget;
           if (change.action === "stop-here" && (target?.chatId !== chat || target.chatType !== (source.chatType ?? "p2p")))

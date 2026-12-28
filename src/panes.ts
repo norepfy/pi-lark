@@ -26,7 +26,6 @@ export interface HerdrWorkersOptions {
   thinkingLevel?: string;
   startupTimeoutMs?: number;
   workerExtensionPath?: string;
-  adminId?: string;
   /** Explicit child environment overrides, useful for isolated tests. Not written to argv. */
   env?: NodeJS.ProcessEnv;
   /** Serve a worker-initiated request. The key is the worker's own conversation key. */
@@ -41,11 +40,11 @@ function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined 
     if (!isManagementQuery(message.operation)) delete sender.management;
     return { action: "manage", operation: message.operation, senderId: userId, chatId, management };
   }
-  if (message.action === "admin-dm") {
+  if (message.action === "entry") {
     const { preview } = message;
-    if (!senderId || sender?.chatType !== "p2p" ||
+    if (!sender || !senderId ||
         (preview !== undefined && (typeof preview !== "string" || !preview.trim() || preview.length > 5000))) return;
-    return { action: "admin-dm", senderId, chatId: sender.chatId, preview };
+    return { action: "entry", senderId, chatId: sender.chatId, preview };
   }
   if (message.action === "workspace") {
     const { args, userScopes } = message;
@@ -132,7 +131,7 @@ class PaneWorker implements ConversationWorker {
   // Only a controller-issued delivery can identify a sender in a shared chat.
   private readonly senders = new Map<string, Sender & { repliesStopped?: boolean }>();
   // A reply grant survives release of the initiating turn, not the pane.
-  private readonly replies = new Map<string, { sender: Sender; until: number }>();
+  private readonly replies = new Map<string, Pick<Sender, "userId" | "chatId">>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
   private readonly deliveries = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
   constructor(private options: HerdrWorkersOptions, private userId: string) {
@@ -195,7 +194,6 @@ class PaneWorker implements ConversationWorker {
     }
     Object.assign(childEnv, { PI_SESSION_ENTRY: "managed", PI_LARK_WORKER: "1", PI_LARK_BRAND: this.options.brand ?? "lark", PI_LARK_SOCKET: socketPath, PI_LARK_RUN_ID: runId, PI_LARK_TOKEN: token });
     childEnv.PI_LARK_LOCALE = this.options.locale?.() ?? "zh";
-    if (this.options.adminId === this.userId) childEnv.PI_LARK_ADMIN_DM = "1";
     const extension = this.options.workerExtensionPath ?? fileURLToPath(new URL("./worker-extension.ts", import.meta.url));
     const args = ["--session", this.sessionFile, "-e", extension];
     const model = savedModel(this.sessionFile) ?? this.options.model;
@@ -254,7 +252,7 @@ class PaneWorker implements ConversationWorker {
   }
   revokeReplies(userId?: string): void {
     for (const [token, grant] of this.replies)
-      if (!userId || grant.sender.userId === userId) this.replies.delete(token);
+      if (!userId || grant.userId === userId) this.replies.delete(token);
     // Revoke late defers without breaking workspace identity on queued inputs.
     for (const sender of this.senders.values())
       if (!userId || sender.userId === userId) sender.repliesStopped = true;
@@ -289,10 +287,9 @@ class PaneWorker implements ConversationWorker {
   private handle(message: any): void {
     if (message.type === "defer") {
       const sender = this.senders.get(message.deliveryId);
-      if (sender?.chatType !== "p2p" || sender.repliesStopped || sender.userId !== this.options.adminId ||
+      if (!sender || sender.repliesStopped ||
           typeof message.id !== "string" || !/^[a-f0-9]{32}$/.test(message.id)) return;
-      if (this.replies.size >= 256) this.replies.delete(this.replies.keys().next().value!);
-      this.replies.set(message.id, { sender, until: Date.now() + 30 * 60_000 });
+      this.replies.set(message.id, { userId: sender.userId, chatId: sender.chatId });
       return;
     }
     if (message.type === "release") {
@@ -329,8 +326,8 @@ class PaneWorker implements ConversationWorker {
         const grant = this.replies.get(message.token);
         // Consume before awaiting the controller's live identity/permission check.
         this.replies.delete(message.token);
-        if (grant && Date.now() < grant.until && typeof message.text === "string" && !checkReply({ text: message.text })) {
-          request = { action: "admin-dm", senderId: grant.sender.userId, chatId: grant.sender.chatId, replyText: message.text };
+        if (grant && typeof message.text === "string" && !checkReply({ text: message.text })) {
+          request = { action: "entry", senderId: grant.userId, chatId: grant.chatId, replyText: message.text };
         }
       } else {
         const sender = this.senders.get(message.deliveryId);
