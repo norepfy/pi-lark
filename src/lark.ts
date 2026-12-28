@@ -640,9 +640,9 @@ function delay(attempt: number, signal?: AbortSignal): Promise<void> {
 type ReferencedResource = NonNullable<IncomingMessage["resourceReferences"]>[number];
 
 /**
- * Only direct text can carry management input. Match the original, unstripped
- * body one-to-one with event mentions; a literal @user or a pasted @_user_N
- * must never stand in for a real mention. IDs follow text order, not SDK order.
+ * Only direct text can carry management input. Match reserved platform keys
+ * one-to-one with event mentions. All other text stays ordinary text.
+ * Verified IDs follow message order, not SDK order.
  */
 function managementFields(message: any, content: unknown, botId?: string): Pick<IncomingMessage, "managementText" | "mentionedUsers"> {
   if (!botId || message.message_type !== "text" || message.parent_id || message.root_id || message.thread_id ||
@@ -663,13 +663,13 @@ function managementFields(message: any, content: unknown, botId?: string): Pick<
 
   const mentionedUsers: string[] = [];
   let valid = true;
-  const managementText = content.text.replace(/@_user_\d+(?!\w)|@/g, key => {
+  const managementText = content.text.replace(/@_user_\d+(?!\w)/g, key => {
     const id = pending.get(key);
     if (!id) { valid = false; return key; }
     pending.delete(key);
     if (id === botId) return " ";
     mentionedUsers.push(id);
-    return "@user";
+    return key;
   }).trim();
   if (!valid || pending.size || !managementText) return {};
   return { managementText, ...(mentionedUsers.length ? { mentionedUsers } : {}) };

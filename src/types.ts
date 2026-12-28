@@ -49,8 +49,9 @@ export interface IncomingMessage {
   commandText?: string;
   chatType?: "p2p" | "group";
   mentionedBot?: boolean;
-  /** Only trusted plain-text events may supply normalized management input. */
+  /** Only direct plain-text events may supply management input. */
   managementText?: string;
+  /** Verified platform mentions only, excluding the current bot. */
   mentionedUsers?: string[];
   /** The directly quoted/replied-to message, if any. */
   parentMessageId?: string;
