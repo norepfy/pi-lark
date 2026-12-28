@@ -1,3 +1,4 @@
+import { type Locale } from "./i18n.ts";
 export const MAX_PROMPT_BYTES = 64_000;
 export const MAX_PUSH_BYTES = 64_000;
 
@@ -13,6 +14,7 @@ export interface BotCommandConfig {
 /** .pi/lark/config.json is the sole source of truth. */
 export interface BotConfig {
   version: 2;
+  locale?: Locale;
   brand: "feishu" | "lark";
   /** Region used for long-connection discovery; defaults to brand when omitted. */
   domain?: "feishu" | "lark";

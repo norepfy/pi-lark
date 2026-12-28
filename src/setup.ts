@@ -1,3 +1,4 @@
+import { ui, type Locale } from "./i18n.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text, matchesKey } from "@earendil-works/pi-tui";
 import { missingBotPermissions, registerBot, type PermissionFailure, type RegisteredBot } from "./registration.ts";
@@ -6,7 +7,8 @@ import { renderQrCode } from "./qr.ts";
 
 /** Verify grants independently of device authorization, using the original credentials. */
 export async function requestBotPermissions(ctx: ExtensionContext, config: RegisteredBot, missing: string[], signal: AbortSignal,
-  onRecheck?: (failure: PermissionFailure | undefined) => void) {
+  onRecheck?: (failure: PermissionFailure | undefined) => void, locale?: Locale) {
+  const t = ui(locale);
   if (signal.aborted) return undefined;
   return ctx.ui.custom<string[] | undefined>((tui, _theme, _keys, done) => {
     const controller = new AbortController();
@@ -26,20 +28,20 @@ export async function requestBotPermissions(ctx: ExtensionContext, config: Regis
     }
     const deadline = setTimeout(finish, 180_000);
     signal.addEventListener("abort", finish, { once: true });
-    let text = "Getting the Feishu / Lark authorization QR code…";
+    let text = t.gettingGrantQr;
     void registerBot({ brand: config.brand, appId: config.appId, scopes: missing, signal: controller.signal,
       onUrl(url, expiresIn) {
         if (controller.signal.aborted) return;
-        text = `Ask the app administrator to scan, grant permissions, approve or publish as needed: ${missing.join(", ")} · QR code expires in ${expiresIn}s (this screen waits up to 3 minutes)\n${renderQrCode(url)}\nIf the QR code is clipped, open:\n${url}`;
+        text = `${t.grantQr(missing.join(", "), expiresIn)}\n${renderQrCode(url)}\n${t.clipped}\n${url}`;
         tui.requestRender();
       },
     }).then(() => {
       if (controller.signal.aborted) return;
-      text = "Scan complete. Checking permissions.";
+      text = t.scanned;
       void check();
     }).catch(() => {
       if (controller.signal.aborted) return;
-      text = "Scan failed, declined or expired. You can grant permissions manually and recheck. Press Esc to go back.";
+      text = t.grantFailed;
       tui.requestRender();
     });
     async function check() {
@@ -60,8 +62,8 @@ export async function requestBotPermissions(ctx: ExtensionContext, config: Regis
     if (signal.aborted) queueMicrotask(finish);
     return {
       render(width: number) {
-        const status = remaining ? "Waiting for permissions" : "Permission check unavailable";
-        return new Text(`${text}\n${status} · Rechecking every 5 seconds for up to 3 minutes · Enter to check now · Esc for later`, 0, 0).render(width);
+        const status = remaining ? t.waitingGrants : t.unavailable;
+        return new Text(`${text}\n${status} · ${t.recheck}`, 0, 0).render(width);
       },
       invalidate() {},
       handleInput(data: string) {
@@ -73,7 +75,8 @@ export async function requestBotPermissions(ctx: ExtensionContext, config: Regis
   });
 }
 
-export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Promise<RegisteredBot | undefined> {
+export async function connectBot(ctx: ExtensionContext, signal: AbortSignal, locale?: Locale): Promise<RegisteredBot | undefined> {
+  const t = ui(locale);
   if (signal.aborted) return;
   return ctx.ui.custom<RegisteredBot | undefined>((tui, _theme, _keys, done) => {
     const controller = new AbortController();
@@ -85,7 +88,7 @@ export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Pr
       signal.removeEventListener("abort", abort);
       done(value);
     };
-    let text = "Getting the Feishu / Lark QR code… · Esc to cancel";
+    let text = t.gettingQr;
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) { abort(); }
     else void registerBot({ brand: "feishu", signal: controller.signal,
@@ -93,7 +96,7 @@ export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Pr
       allowExistingApp: true,
       onUrl(url, expiresIn) {
         if (finished) return;
-        text = `Scan with Feishu / Lark to create or connect a bot · ${expiresIn}s · Esc to cancel\nThe first account to scan becomes the administrator. Do not share the QR code or link.\n${renderQrCode(url)}\nIf clipped, widen the terminal or open:\n${url}`;
+        text = `${t.scan(expiresIn)}\n${renderQrCode(url)}\n${t.clipLink}\n${url}`;
         tui.requestRender();
       },
     }).then((result) => {
@@ -102,7 +105,7 @@ export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Pr
       finish(result);
     }).catch(() => {
       if (finished) return;
-      text = "Authorization failed, declined or expired. Press Esc to go back and scan again.";
+      text = t.authFailed;
       tui.requestRender();
     });
     return {

@@ -1,3 +1,4 @@
+import { ui, type Locale } from "./i18n.ts";
 import { runCommand } from "./command-runner.ts";
 import { ApprovalCards } from "./approval.ts";
 import { Workspace } from "./workspace.ts";
@@ -8,7 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { CardUpdateRateLimit, DeliveryError } from "./types.ts";
 import { isMissing, readConfigSnapshot, readPrivateJson, updateConfig, writePrivateJson } from "./storage.ts";
 import { parseBuiltin, matchConfiguredCommand, hasContext, type BotCommand, type ConfiguredCommandMatch } from "./commands.ts";
-import { describeChange, resolveManagement, type ManagementChange } from "./management.ts";
+import { changeResult, describeChange, resolveManagement, type ManagementChange } from "./management.ts";
 import { MAX_PROMPT_BYTES, checkReply, configuredPushTarget, type ChatReply, conversationKey, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type Sender, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
 
@@ -44,7 +45,7 @@ export function splitText(text: string, maxBytes = 12_000): string[] {
     part += char; bytes += size;
   }
   if (part) parts.push(part);
-  return parts.length ? parts : ["(No text reply)"];
+  return parts.length ? parts : [ui().noText];
 }
 
 /** Count Markdown header/separator pairs, not pipes in data or fenced examples. */
@@ -73,7 +74,7 @@ function splitPush(body: string): string[] {
 
 /** One in-flight edit and one coalesced pending snapshot, never an unbounded token queue. */
 export class ProgressMessage {
-  private latest = "⏳ Working…";
+  private latest = "";
   private sent = "";
   private timer?: ReturnType<typeof setTimeout>;
   private pending: Promise<void> = Promise.resolve();
@@ -156,19 +157,21 @@ class ChatOutput {
   private card?: Promise<ProgressMessage | undefined>;
   private progress?: ProgressMessage;
   private text = "";
-  private status = "⏳ Working…";
+  private status = "";
   private closed = false;
   private readonly stop = new AbortController();
   constructor(private transport: BotTransport, private chatId: string, private interval: number | undefined,
-    private onError: (error: unknown) => void) {}
+    private onError: (error: unknown) => void, private messages: () => ReturnType<typeof ui>) {}
   receive(event: WorkerEvent): void {
     if (this.closed) return;
+    const t = this.messages();
+    this.status ||= t.working;
     if (event.type === "text") this.text = event.text;
     if (event.type === "progress") this.status = event.text;
     if (!this.card) {
       const card = this.tail.then(async () => {
         if (this.closed) return undefined;
-        const stream = await this.transport.startStream(this.chatId, "⏳ Working…");
+        const stream = await this.transport.startStream(this.chatId, t.working);
         const progress = new ProgressMessage(stream, this.interval, this.onError);
         if (this.closed) { await progress.finish(undefined); return undefined; }
         if (this.card === card) { this.progress = progress; progress.set(`${this.status}\n\n${this.text}`); }
@@ -179,8 +182,8 @@ class ChatOutput {
     }
     if (event.type === "done") {
       const card = this.card;
-      const text = event.text || this.text || (event.error ? "Pi turn failed." : "(No text reply)");
-      this.card = undefined; this.progress = undefined; this.text = ""; this.status = "⏳ Working…";
+      const text = event.text || this.text || (event.error ? t.failedTurn : t.noText);
+      this.card = undefined; this.progress = undefined; this.text = ""; this.status = "";
       this.tail = card.then(async (progress) => {
         if (!progress) return;
         if (this.closed) { await progress.finish(undefined); return; }
@@ -193,7 +196,7 @@ class ChatOutput {
       }).catch(async (error) => {
         this.onError(error);
         if (!this.closed) await this.transport.send(this.chatId,
-          "⚠️ Reply failed or was incomplete. Check the local Pi session for the full result. Not retried to avoid duplicates.").catch(this.onError);
+          t.incomplete).catch(this.onError);
       });
     } else this.progress?.set(`${this.status}\n\n${this.text}`);
   }
@@ -251,10 +254,11 @@ export interface ControllerOptions {
 /** Pushes are unsolicited, so bound both their size and their rate. */
 const PUSH_WINDOW_MS = 60_000, PUSH_MAX_PER_WINDOW = 20, PUSH_MAX_PARTS = 4;
 /** Addressed but unusable. Answering beats silence, which is indistinguishable from a lost message. */
-function unsupportedNote(message: IncomingMessage): string {
-  if (message.unsupported === "empty_text") return "Please add your request after the @mention.";
-  if (message.unsupported === "content") return "Could not parse the message. Please resend it as text.";
-  return `Unsupported message type: ${message.text}. Please resend as text or a file.`;
+function unsupportedNote(message: IncomingMessage, locale?: Locale): string {
+  const t = ui(locale);
+  if (message.unsupported === "empty_text") return t.mention;
+  if (message.unsupported === "content") return t.unreadable;
+  return t.unsupported(message.text);
 }
 
 export class BotController {
@@ -292,6 +296,8 @@ export class BotController {
     this.onError = options.onError ?? (() => {});
     this.workspace = new Workspace(options.stateDir, this.approvals);
   }
+  get locale() { return this.options.config.locale; }
+  private get t() { return ui(this.locale); }
   get status() { return { active: this.active, connection: this.options.transport.state ?? (this.active ? "connected" : "stopped"), users: this.users.size,
     allowlisted: this.options.config.allowlist.length, sessions: this.options.workers.list?.() ?? [],
     pushTarget: this.pushTarget ? { chatId: this.pushTarget.chatId, chatType: this.pushTarget.chatType } : undefined,
@@ -483,7 +489,7 @@ export class BotController {
       } catch (error) {
         this.onError(error);
         // No work has run yet, so leave the ID available for a retry.
-        this.controlReply(message, "⚠️ Could not save local state. This request did not run. Please resend it.");
+        this.controlReply(message, this.t.saveFailed);
         return;
       }
       remember(this.seen, message.id);
@@ -499,7 +505,7 @@ export class BotController {
         if (!this.active) { this.undelivered?.push(message); return; }
         if (!this.isAllowed(message.userId, groupId)) return;
         if (message.unsupported && !(message.unsupported === "empty_text" && message.parentMessageId)) {
-          await this.options.transport.send(message.chatId, unsupportedNote(message), message.id);
+          await this.options.transport.send(message.chatId, unsupportedNote(message, this.locale), message.id);
           return;
         }
         if (botCommand) {
@@ -511,7 +517,7 @@ export class BotController {
           const current = matchConfiguredCommand(message, this.options.config.commands);
           if (!current || current.name !== configuredCommand.name || JSON.stringify(current.def.argv) !== JSON.stringify(configuredCommand.def.argv)) {
             if (this.active) await this.options.transport.send(message.chatId,
-              `Command /${configuredCommand.name} changed or was removed. The old command did not run.`, message.id);
+              this.t.changedCommand(configuredCommand.name), message.id);
             return;
           }
           await this.executeConfiguredCommand(message, key, current, groupId);
@@ -524,7 +530,7 @@ export class BotController {
       let queue = this.users.get(key);
       if (!queue) { queue = { tail: Promise.resolve(), count: 0, stops: 0 }; this.users.set(key, queue); }
       if (queue.count >= 20 || Buffer.byteLength(message.text) > MAX_PROMPT_BYTES) {
-        void this.options.transport.send(message.chatId, "Message too long or queue full (20 messages max). Try again later.", message.id).catch(this.onError);
+        void this.options.transport.send(message.chatId, this.t.queueFull, message.id).catch(this.onError);
         return;
       }
       this.enqueue(queue, run);
@@ -559,10 +565,9 @@ export class BotController {
   }
 
   private async applyChange(message: IncomingMessage, intent: ManagementChange,
-    approval: { signal: AbortSignal; target: PushTarget | null }): Promise<string> {
+    approval: { signal: AbortSignal; target: PushTarget | null }) {
     const { config, stateDir } = this.options;
-    let notice = "";
-    await updateConfig(stateDir, (current) => {
+    const saved = await updateConfig(stateDir, (current) => {
       approval.signal.throwIfAborted();
       if (!this.active || current.appId !== config.appId || current.adminId !== message.userId)
         throw new WorkspaceError("Admin or app settings changed. No action taken.");
@@ -572,30 +577,26 @@ export class BotController {
         case "set-target":
           current.pushTarget = { version: 1, appId: current.appId, chatId: message.chatId,
             chatType: message.chatType ?? "p2p", setBy: message.userId, setAt: new Date().toISOString() };
-          notice = "This chat is now the project's only push target.";
           break;
         case "stop-here": case "clear-target":
           current.pushTarget = null;
-          notice = "Push target cleared.";
           break;
         case "allow": case "deny": {
           const group = intent.scope === "group";
           if (group && (message.chatType !== "group" || message.chatId !== intent.id)) throw new Error("Group chat mismatch.");
-          if (!group && intent.id === current.adminId) { notice = "You cannot change the administrator in chat."; break; }
+          if (!group && intent.id === current.adminId) throw new WorkspaceError("You cannot change the administrator in chat.");
           const key = group ? "groups" : "allowlist";
           const subjects = new Set(current[key]);
           if (intent.action === "allow") subjects.add(intent.id); else subjects.delete(intent.id);
           current[key] = [...subjects].sort();
-          notice = (intent.action === "allow" ? "Access granted: " : "Access revoked: ") + (group ? "this group (only when the bot is mentioned here)" : intent.id) + ".";
-          if (intent.action === "deny" && !group && current.groups?.length)
-            notice += " Only individual access was removed. Group access still applies.";
           break;
         }
       }
     });
     await this.syncConfig();
-    this.options.onNotice?.(notice);
-    return notice;
+    const status = changeResult(intent, !!saved.groups?.length, config.locale);
+    this.options.onNotice?.(status);
+    return { text: changeResult(intent, !!saved.groups?.length, "en"), status };
   }
 
   private disableReplies(key: string, bypassedQueue = false): void {
@@ -616,22 +617,22 @@ export class BotController {
     const current = this.running.get(key), worker = this.liveChannel(key)?.worker;
     current?.controller.abort();
     for (const [call, active] of this.senderCalls) if (active.key === key) call.abort();
-    const command = current?.command ? `Requested cancellation of custom command ${current.command}. ` : "";
+    const command = current?.command ? this.t.cancelCommand(current.command) : "";
     if (command && !worker?.interrupt) return command;
-    if (!current && !worker) return "No active session.";
+    if (!current && !worker) return this.t.noSession;
     try { await worker?.interrupt?.(); }
     catch (error) {
       this.onError(error);
-      return command + "Could not confirm that Pi stopped. Check the corresponding Herdr tab.";
+      return command + this.t.stopUnconfirmed;
     }
-    return command + "Asked Pi to interrupt the current operation. Pi manages any messages already queued there.";
+    return command + this.t.stopRequested;
   }
 
   private async commandFailed(error: unknown, name: BotCommand["name"], chatId: string, replyTo: string): Promise<void> {
     this.onError(error);
     // A confirmation can fail after the change was committed. Never retry a reset.
     if (this.active) await this.options.transport.send(chatId,
-      `⚠️ /${name} failed to run or reply. Check the local Pi session.`, replyTo);
+      this.t.commandFailed(name), replyTo);
   }
 
   private liveChannel(key: string) {
@@ -658,19 +659,19 @@ export class BotController {
   private async executeCommand(message: IncomingMessage, key: string, value: BotCommand): Promise<void> {
     const { transport, workers } = this.options;
     if (value.name === "stop") {
-      this.controlReply(message, value.arg ? "Usage: /stop" : this.interrupt(key));
+      this.controlReply(message, value.arg ? this.t.stopUsage : this.interrupt(key));
       return;
     }
     if (value.name === "new") {
-      if (value.arg || hasContext(message)) { this.controlReply(message, "Usage: /new (send it alone, without arguments, quotes or attachments)."); return; }
+      if (value.arg || hasContext(message)) { this.controlReply(message, this.t.newUsage); return; }
       if (!workers.reset) throw new Error("This Pi session does not support resetting history.");
       await this.changeSession(key, message.chatId, workers.reset(key));
       this.workspace.forget(key);
-      let notice = "Started a new Pi session.";
+      let notice = this.t.newSession;
       if (key === this.options.config.adminId) {
-        notice += " Temporary names, approvals and replies from the old session do not carry over. Scheduled tasks in other sessions keep running. Contact those sessions again to continue receiving updates.";
+        notice += this.t.resetInfo;
         if (this.options.config.pushTarget?.chatId === message.chatId)
-          notice += "\nThis chat is still the project push target. Ask to clear the push target to remove it.";
+          notice += this.t.stillTarget;
       }
       await transport.send(message.chatId, notice, message.id);
       return;
@@ -678,20 +679,20 @@ export class BotController {
     if (!value.arg) {
       const current = await workers.getModel?.(key) ?? this.options.defaultModel;
       if (transport.sendCard) {
-        const id = await transport.sendCard(message.chatId, modelPickerCard(this.options.availableModels ?? [], current), message.id);
+        const id = await transport.sendCard(message.chatId, modelPickerCard(this.options.availableModels ?? [], current, undefined, 0, this.locale), message.id);
         this.modelCards.set(message.chatId, { messageId: id, key, ...(message.chatType === "group" ? {} : { ownerId: message.userId }) });
       } else {
         const list = (this.options.availableModels ?? []).slice(0, 80).map((model) => `- ${model.provider}/${model.id}`).join("\n");
-        await transport.send(message.chatId, `Current model: ${current ? `${current.provider}/${current.id}` : "not set"}\n${list}`, message.id);
+        await transport.send(message.chatId, this.t.currentModel(current ? `${current.provider}/${current.id}` : this.t.notSet) + "\n" + list, message.id);
       }
       return;
     }
     const model = await this.selectModel(key, message.chatId, value.arg);
     if (!model) {
-      await transport.send(message.chatId, "Model unavailable. Send /model to see available models.", message.id);
+      await transport.send(message.chatId, this.t.modelUnavailable, message.id);
       return;
     }
-    await transport.send(message.chatId, `Switched this session to ${model.provider}/${model.id}.\nYour next message will use this model with the current history.`, message.id);
+    await transport.send(message.chatId, this.t.switched(`${model.provider}/${model.id}`), message.id);
   }
 
   private async selectModel(key: string, chatId: string, choice: string): Promise<ModelSpec | undefined> {
@@ -722,12 +723,12 @@ export class BotController {
       try {
         if (action.action === "set_model") {
           const selected = await this.selectModel(card.key, chatId, action.key);
-          if (selected) await transport.updateCard?.(messageId, modelSelectedCard(selected));
+          if (selected) await transport.updateCard?.(messageId, modelSelectedCard(selected, this.locale));
           return;
         }
         const current = await workers.getModel?.(card.key) ?? this.options.defaultModel;
         await transport.updateCard?.(messageId, modelPickerCard(this.options.availableModels ?? [], current,
-          action.action === "models" ? action.provider : undefined, action.action === "models" ? action.page : 0));
+          action.action === "models" ? action.provider : undefined, action.action === "models" ? action.page : 0, this.locale));
       } catch (error) { await this.commandFailed(error, "model", chatId, messageId); }
     });
   }
@@ -737,6 +738,7 @@ export class BotController {
     if (!this.active) return { ok: false, text: "The Lark bot is not listening." };
     if (request.action === "workspace" || request.action === "admin-dm" || request.action === "manage") {
       const chat = this.channels.get(key)?.chatId, { config, transport } = this.options;
+      const t = ui(config.locale);
       const group = key.startsWith("group:");
       if (!chat || (group ? key !== "group:" + chat : key !== request.senderId))
         return { ok: false, text: "Workspace identity does not match this session." };
@@ -775,12 +777,11 @@ export class BotController {
           if (change.action === "clear-target" && !target) return { ok: true, text: this.describeTarget() };
           const snapshot = this.options.config.pushTarget;
           const text = await this.approvals.run(transport, {
-            chat, sender: request.senderId, replyTo: source.id, title: "Change bot settings?",
-            details: describeChange(change, chat, this.describeTarget()), button: "Confirm change",
+            locale: config.locale, chat, sender: request.senderId, replyTo: source.id, title: t.changeSettings,
+            details: describeChange(change, chat, target ? t.target(`${target.chatType === "group" ? t.group : t.dm} ${target.chatId}`) : t.noTarget, config.locale), button: t.confirmChange,
           }, active, async () => {
             await check();
-            const notice = await this.applyChange(source, change, { signal: active, target: snapshot });
-            return { text: notice, status: notice };
+            return this.applyChange(source, change, { signal: active, target: snapshot });
           });
           return { ok: true, text };
         }
@@ -788,10 +789,10 @@ export class BotController {
           return await this.reply(key, { text: request.replyText }, active, request.senderId);
         } else if (request.preview !== undefined) {
           await this.approvals.run(transport, {
-            chat, sender: request.senderId, title: "Confirm this action", details: request.preview, button: "Allow once",
+            locale: config.locale, chat, sender: request.senderId, title: t.confirmAction, details: request.preview, button: t.allowOnce,
           }, active, async () => {
             await check();
-            return { text: "", status: "Approved once. Check the chat reply for the result." };
+            return { text: "", status: t.approvedOnce };
           });
         }
         return { ok: true, text: "" };
@@ -857,7 +858,7 @@ export class BotController {
     const body = text.trim();
     if (!body) return { ok: false, text: "Empty push message." };
     const all = splitPush(body), parts = all.slice(0, PUSH_MAX_PARTS);
-    if (all.length > PUSH_MAX_PARTS) parts[parts.length - 1] += "\n\n(Message truncated)";
+    if (all.length > PUSH_MAX_PARTS) parts[parts.length - 1] += "\n\n" + this.t.truncated;
     const now = Date.now();
     this.pushBudget = this.pushBudget.filter((card) => card.pending || now - card.at < PUSH_WINDOW_MS);
     // Reserve the whole push; unsent cards must not expire while a network call is pending.
@@ -890,11 +891,11 @@ export class BotController {
   private async executeConfiguredCommand(message: IncomingMessage, key: string, match: ConfiguredCommandMatch, groupId?: string): Promise<void> {
     const label = `/${match.name}`;
     if (hasContext(message)) {
-      await this.options.transport.send(message.chatId, `${label} does not accept quotes or attachments. Command not run.`, message.id);
+      await this.options.transport.send(message.chatId, this.t.noAttachments(label), message.id);
       return;
     }
     if (!match.exact) {
-      await this.options.transport.send(message.chatId, `Usage: ${label} (no extra arguments, quotes or attachments).`, message.id);
+      await this.options.transport.send(message.chatId, this.t.usage(label), message.id);
       return;
     }
     const controller = new AbortController();
@@ -913,16 +914,9 @@ export class BotController {
     let reply: string;
     if (result.ok) {
       const body = result.output.replace(/\s+$/u, "");
-      reply = body || `Command ${label} completed with no output.`;
+      reply = body || this.t.noOutput(label);
     } else {
-      const failure = ({
-        spawn: "Could not start the command. Check the configuration and executable.",
-        timeout: "Command timed out and was stopped.",
-        limit: "Output limit exceeded. Command stopped.",
-        exit: "Command exited with a nonzero status.",
-        aborted: "Command stopped.",
-      } as const)[result.failure];
-      reply = `⚠️ Command ${label} failed: ${failure}`;
+      reply = this.t.customFailed(label, this.t[result.failure]);
     }
     const check = async () => {
       await this.syncConfig();
@@ -955,14 +949,14 @@ export class BotController {
         if (!this.active || !this.isAllowed(userId, groupId)) return;
       }
       if (message.mergedForward && !message.quotedText && !message.attachments?.length) {
-        await transport.send(chatId, "Could not read the forwarded messages. Please resend the original text or attachments.", id);
+        await transport.send(chatId, this.t.forwardFailed, id);
         return;
       }
       if (message.unsupported === "empty_text") {
         if (!message.quotedText?.trim() && !message.attachments?.length) {
           await transport.send(chatId, message.preparationWarning
-            ? "Could not read the quoted message. Resend its contents or add your request after the @mention."
-            : unsupportedNote(message), id);
+            ? this.t.quoteFailed
+            : unsupportedNote(message, this.locale), id);
           return;
         }
         message = { ...message, text: "", unsupported: undefined };
@@ -983,7 +977,7 @@ export class BotController {
         : "";
       const request = [message.text, quotedText, attachmentText, preparationWarning].filter(Boolean).join("\n\n");
       if (Buffer.byteLength(request) > MAX_PROMPT_BYTES) {
-        await transport.send(chatId, "Message and quoted content exceed 64,000 bytes. Shorten the message or attach a file.", id);
+        await transport.send(chatId, this.t.tooLong, id);
         return;
       }
       const worker = await workers.open(key);
@@ -994,7 +988,7 @@ export class BotController {
       if (!channel || channel.worker !== worker || channel.chatId !== chatId) {
         channel?.output.close();
         channel = { worker, chatId, groupId, lastUserId: userId, replies: new Map(),
-          output: new ChatOutput(transport, chatId, this.options.streamInterval, this.onError) };
+          output: new ChatOutput(transport, chatId, this.options.streamInterval, this.onError, () => this.t) };
         this.channels.set(key, channel);
       }
       const output = channel.output;
@@ -1014,7 +1008,7 @@ export class BotController {
       else this.disableReplies(key);
       if (!signal.aborted) this.onError(error);
       if (this.active && !signal.aborted) await transport.send(chatId,
-        "❌ Delivery failed or is uncertain. Check the Pi session. Not retried to avoid duplicate execution.", id);
+        this.t.deliveryFailed, id);
     } finally { this.running.delete(key); }
   }
 
@@ -1048,7 +1042,7 @@ export class BotController {
         if (config?.appId === this.options.config.appId) {
           await Promise.all(this.undelivered.map(async ({ userId, chatType, chatId, id }) => {
             if (!this.isAllowed(userId, chatType === "group" ? chatId : undefined, config)) return;
-            await this.options.transport.send(chatId, "⚠️ Bot disconnected. This request did not run. Resend it after reconnection.", id).catch(this.onError);
+            await this.options.transport.send(chatId, this.t.disconnected, id).catch(this.onError);
           }));
         }
       }

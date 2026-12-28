@@ -5,6 +5,7 @@
  * not expose a request signal for `begin`). No credential is logged.
  */
 
+import { ui, type Locale } from "./i18n.ts";
 import { gzipSync } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
 import { isUserOpenId } from "./storage.ts";
@@ -75,14 +76,15 @@ export function scopeApplyUrl(config: Pick<RegisteredBot, "brand" | "appId">, sc
 }
 
 /** Official CLI's scope-apply page; the administrator still confirms the grants. */
-export function permissionInstructions(config: Pick<RegisteredBot, "brand" | "appId">, scopes = addons.scopes.tenant): string {
+export function permissionInstructions(config: Pick<RegisteredBot, "brand" | "appId">, scopes = addons.scopes.tenant, locale?: Locale): string {
+  const t = ui(locale);
   const host = OPEN_DOMAINS[config.brand];
   return [
-    "Open this official page to apply for the required bot permissions (sign in as an app administrator):",
+    t.apply,
     scopeApplyUrl(config, scopes),
-    "Confirm the requested permissions and complete any required approval/publication. This link does not grant permissions automatically.",
-    `Enable the bot, long-connection event im.message.receive_v1 and callback card.action.trigger in https://${host}/app/${encodeURIComponent(config.appId)}/event`,
-    "No user OAuth login is needed. Listening starts automatically after binding.",
+    t.publish,
+    t.events(`https://${host}/app/${encodeURIComponent(config.appId)}/event`),
+    t.noOAuth,
   ].join("\n");
 }
 
@@ -91,12 +93,13 @@ export interface PermissionFailure { stage: "token" | "scopes"; code?: number }
 /** No SDK response or credentials may reach the terminal. */
 export class PermissionPolicyError extends Error {
   readonly stage: PermissionFailure["stage"];
-  constructor(config: Pick<RegisteredBot, "brand" | "appId">, stage: PermissionFailure["stage"]) {
+  constructor(config: Pick<RegisteredBot, "brand" | "appId"> & { locale?: Locale }, stage: PermissionFailure["stage"]) {
+    const t = ui(config.locale);
     const url = `https://${OPEN_DOMAINS[config.brand]}/app/${encodeURIComponent(config.appId)}`;
-    const action = stage === "token" ? "App access token request" : "App permission check";
+    const action = stage === "token" ? t.tokenAction : t.scopeAction;
     const accountHint = config.brand === "feishu" && stage === "token"
-      ? "If you signed in with a Doubao account, switch to your organization's Feishu account." : "Check your account and organization.";
-    super(`${action} failed (21001). This may be an account or access policy issue. Automatic retries paused.\n${accountHint} Then run /lark link to scan again.\nAsk the app administrator to check app status and security settings at ${url}. If the issue persists, contact your administrator or support with code 21001 and the App ID. Do not share the App Secret.`);
+      ? t.doubao : t.accountHint;
+    super(t.policy(action, accountHint, url));
     this.stage = stage;
   }
 }

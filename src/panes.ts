@@ -21,6 +21,7 @@ export interface HerdrWorkersOptions {
   stateDir?: string;
   appId: string;
   brand?: BotConfig["brand"];
+  locale?: () => BotConfig["locale"];
   model?: { provider: string; id: string };
   thinkingLevel?: string;
   startupTimeoutMs?: number;
@@ -193,6 +194,7 @@ class PaneWorker implements ConversationWorker {
       if (key.startsWith("PI_SUBAGENT_") || key.startsWith("PI_LARK_") || ["PI_SESSION_ID", "PI_SESSION_FILE"].includes(key)) delete childEnv[key];
     }
     Object.assign(childEnv, { PI_SESSION_ENTRY: "managed", PI_LARK_WORKER: "1", PI_LARK_BRAND: this.options.brand ?? "lark", PI_LARK_SOCKET: socketPath, PI_LARK_RUN_ID: runId, PI_LARK_TOKEN: token });
+    childEnv.PI_LARK_LOCALE = this.options.locale?.() ?? "zh";
     if (this.options.adminId === this.userId) childEnv.PI_LARK_ADMIN_DM = "1";
     const extension = this.options.workerExtensionPath ?? fileURLToPath(new URL("./worker-extension.ts", import.meta.url));
     const args = ["--session", this.sessionFile, "-e", extension];
@@ -275,7 +277,7 @@ class PaneWorker implements ConversationWorker {
         this.deliveries.set(id, { resolve, reject });
         timer = setTimeout(() => reject(new Error("Pi worker handoff timed out; delivery is uncertain, not retried")), 10_000);
         const origin = sender && { userId: sender.userId, chatId: sender.chatId, chatType: sender.chatType };
-        this.socket!.write(`${JSON.stringify({ ...payload, sender: origin, id })}\n`, (error) => {
+        this.socket!.write(`${JSON.stringify({ ...payload, locale: this.options.locale?.(), sender: origin, id })}\n`, (error) => {
           if (error) reject(new Error("Pi worker handoff failed; delivery is uncertain, not retried"));
         });
       });

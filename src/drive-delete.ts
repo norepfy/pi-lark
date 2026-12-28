@@ -1,3 +1,4 @@
+import { ui, type Locale } from "./i18n.ts";
 import { WorkspaceError } from "./oauth.ts";
 
 export const deleteScopes = ["space:document:delete", "drive:drive.metadata:readonly"];
@@ -37,12 +38,12 @@ export async function fileTitle(run: Run, target: FileTarget): Promise<string> {
   return file.title;
 }
 
-export async function deleteConfirmed(run: Run, target: FileTarget, title: string) {
+export async function deleteConfirmed(run: Run, target: FileTarget, title: string, locale?: Locale) {
   if (await fileTitle(run, target) !== title)
     throw new WorkspaceError("File name changed. Nothing deleted. Verify the file again.");
   const text = await run(["drive", "+delete", "--file-token", target.token, "--type", target.type, "--yes"]);
   const result = JSON.parse(text);
   if (result?.ok !== true || result.data?.file_token !== target.token || result.data.type !== target.type)
     throw new WorkspaceError("Deletion uncertain. Check the file before proceeding. Do not retry automatically.");
-  return { text, status: result.data.deleted === true ? "Deleted." : "Deletion submitted but not yet confirmed. Do not resubmit." };
+  return { text, status: result.data.deleted === true ? ui(locale).deleted : ui(locale).deleting };
 }

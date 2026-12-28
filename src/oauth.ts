@@ -1,3 +1,4 @@
+import { ui } from "./i18n.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DOMAINS, OPEN_DOMAINS, scopeApplyUrl } from "./registration.ts";
 import type { BotConfig } from "./types.ts";
@@ -38,12 +39,13 @@ export async function authorizeUser(
   const link = device.verification_uri_complete || device.verification_uri;
   if (device.error || typeof link !== "string" || !link.startsWith(accounts + "/") || /[\s()\\]/.test(link) ||
       typeof device.device_code !== "string" || !device.device_code) throw retry;
+  const t = ui(config.locale);
   const code = !device.verification_uri_complete && typeof device.user_code === "string" && /^[\w-]+$/.test(device.user_code)
-    ? " and enter code " + device.user_code : "";
+    ? t.authCode(device.user_code) : "";
   const deadline = Date.now() + Math.min(300, Number(device.expires_in ?? 240)) * 1000;
   let interval = Math.max(1, Number(device.interval) || 5);
   if (Date.now() >= deadline) throw expired;
-  await send(`[Authorize](${link}) with the account used in this DM${code}. Work resumes automatically. The link expires in at most 5 minutes. Do not forward it.\nRequested scopes: ${scopes.join(", ")}. If you did not request this, decline or send /stop.`);
+  await send(t.authorize(link, code, scopes.join(", ")));
   while (Date.now() + interval * 1000 < deadline) {
     await sleep(interval * 1000, undefined, { signal });
     if (Date.now() >= deadline) break;

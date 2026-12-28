@@ -38,6 +38,8 @@ pi install -l /absolute/path/to/pi-lark
 
 Start an interactive Pi session in `herdr` from the target project and trust it (run `/reload` first if Pi is already open). In the local terminal, run `/lark link` and scan the QR code to bind the admin. Once permissions, event subscriptions, and app publishing are complete, trusted projects with a bound admin listen automatically. See [initial setup](SETUP.md).
 
+**UI language:** Chinese by default. For English, add `"locale": "en"` to the top level of the existing `.pi/lark/config.json`. Set `"locale": "zh"` or remove the field to switch back. This changes local prompts and chat cards, not model replies. No relinking needed.
+
 ## Try it
 
 - **DM:** “What meetings do I have tomorrow?” — primary calendar lookups use your personal identity, not the bot’s calendar.

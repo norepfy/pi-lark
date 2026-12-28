@@ -1,3 +1,4 @@
+import { ui } from "./i18n.ts";
 import { createConnection, type Socket } from "node:net";
 import { randomBytes } from "node:crypto";
 import { Type } from "typebox";
@@ -33,6 +34,7 @@ function textFrom(message: { content: unknown }, commentary?: string[]): string 
 
 /** A chat-bound bridge, not a task scheduler. Pi owns execution and follow-up queuing. */
 export default function larkWorkerExtension(pi: ExtensionAPI): void {
+  let t = ui(process.env.PI_LARK_LOCALE === "en" ? "en" : "zh");
   const socketPath = process.env.PI_LARK_SOCKET;
   const runId = process.env.PI_LARK_RUN_ID;
   const token = process.env.PI_LARK_TOKEN;
@@ -146,8 +148,9 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       try {
         // Carry the sender with each queued input, never as mutable chat-wide state.
         const { sender } = message;
+        t = ui(message.locale);
         const content = sender
-          ? `From \`${sender.userId}\` · ${sender.chatType === "group" ? "Group" : "DM"} \`${sender.chatId}\`\n\n${message.text}`
+          ? `${t.from} \`${sender.userId}\` · ${sender.chatType === "group" ? t.sourceGroup : t.sourceDM} \`${sender.chatId}\`\n\n${message.text}`
           : message.text;
         pi.sendMessage({ customType: inputType, content, display: true,
           details: { history: { kind: "request" }, ...(sender && { deliveryId: message.id }) },
@@ -199,9 +202,9 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         throw new Error("Text replies are automatic on this turn. Answer directly or send just the file. Nothing sent.");
       const revision = inputRevision;
       if (localInput) {
-        const preview = [message.text, message.path && "File: " + message.path].filter(Boolean).join("\n");
-        if (await ctx?.ui.select(`Send to the Lark chat bound to this tab?\n${preview}`,
-          ["Cancel", "Send"], { signal, blockedKind: "permission" }) !== "Send")
+        const preview = [message.text, message.path && t.file + message.path].filter(Boolean).join("\n");
+        if (await ctx?.ui.select(t.confirmSend(preview),
+          [t.cancel, t.send], { signal, blockedKind: "permission" }) !== t.send)
           throw new Error("Not confirmed. Local content was not sent.");
       }
       signal?.throwIfAborted();
@@ -213,7 +216,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     ctx = eventCtx;
     ctx.ui.setStatus("lark", botBadge("🐣", process.env.PI_LARK_BRAND));
     if (!socketPath || !runId || !token) {
-      ctx.ui.notify("Local Lark connection not configured. Reopen the session.", "error"); ctx.shutdown(); return;
+      ctx.ui.notify(t.reopen, "error"); ctx.shutdown(); return;
     }
     if (process.env.PI_LARK_ADMIN_DM === "1") {
       // Generic session entrance. Bind the request before any asynchronous
@@ -285,7 +288,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       if (!direct) {
         initialLarkBatch = false;
         discardText();
-        if (outputOpen) emit({ type: "done", text: "Reply complete." });
+        if (outputOpen) emit({ type: "done", text: t.complete });
       }
       release();
       if (direct && event.message.role === "custom")
@@ -308,7 +311,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     const reason = event.message.stopReason;
     if (reason === "error") {
       discardText();
-      pendingEnd = { type: "done", text: "Pi turn failed.", error: true };
+      pendingEnd = { type: "done", text: t.failedTurn, error: true };
       return;
     }
     // Pi may only attach the phase at the end of a streamed block. Close its
@@ -317,7 +320,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     text = textFrom(event.message, reason === "aborted" ? undefined : commentary);
     for (const note of commentary) emit({ type: "done", text: note });
     if (reason === "length") {
-      pendingEnd = { type: "done", text: (text ? text + "\n\n" : "") + "⚠️ Reply truncated at the length limit." };
+      pendingEnd = { type: "done", text: (text ? text + "\n\n" : "") + t.replyLimit };
       return;
     }
     if (commentary.length && !text.trim()) return;
@@ -325,22 +328,22 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       emit({ type: "text", text });
       return;
     }
-    emit({ type: "done", text: reason === "aborted" ? "⏹ Turn stopped." : text || "(No text reply)", error: false });
+    emit({ type: "done", text: reason === "aborted" ? t.turnStopped : text || t.noText, error: false });
     forwardReply = false;
   });
-  pi.on("tool_execution_start", (event) => emit({ type: "progress", text: `Running tool: ${event.toolName}` }));
-  pi.on("tool_execution_end", (event) => emit({ type: "progress", text: `${event.isError ? "Tool failed" : "Tool finished"}: ${event.toolName}` }));
+  pi.on("tool_execution_start", (event) => emit({ type: "progress", text: t.runningTool(event.toolName) }));
+  pi.on("tool_execution_end", (event) => emit({ type: "progress", text: event.isError ? t.toolFailed(event.toolName) : t.toolFinished(event.toolName) }));
   pi.on("agent_settled", () => {
     release();
     if (pendingEnd) finishPending();
-    else if (outputOpen || queuedText !== undefined) emit({ type: "done", text: text || "Turn ended." });
+    else if (outputOpen || queuedText !== undefined) emit({ type: "done", text: text || t.ended });
     initialLarkBatch = false;
     localInput = false;
     forwardReply = false;
   });
-  pi.on("ui_prompt_start", () => { if (outputOpen) emit({ type: "progress", text: "Waiting for local confirmation…" }); });
+  pi.on("ui_prompt_start", () => { if (outputOpen) emit({ type: "progress", text: t.waiting }); });
   const blockSwitch = () => {
-    ctx?.ui.notify("This tab is bound to a Lark chat. Stop the bot before managing session history.", "warning");
+    ctx?.ui.notify(t.boundTab, "warning");
     return { cancel: true as const };
   };
   pi.on("session_before_switch", blockSwitch); pi.on("session_before_fork", blockSwitch);

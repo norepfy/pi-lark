@@ -1,3 +1,4 @@
+import { ui, type Locale } from "./i18n.ts";
 import { isUserOpenId } from "./storage.ts";
 import type { IncomingMessage } from "./types.ts";
 
@@ -36,12 +37,22 @@ export function resolveManagement(message: IncomingMessage, operation: string): 
     return { action: operation === "allow-group" ? "allow" : "deny", scope: "group", id: message.chatId };
 }
 
-export function describeChange(change: ManagementChange, chat: string, target: string): string {
-  if (change.action === "set-target") return "Make this chat (" + chat + ") the project's only push target, replacing the existing one.";
-  if (change.action === "stop-here") return "Stop project pushes to this chat (" + chat + ").";
-  if (change.action === "clear-target") return "Turn off pushes for the entire project.\n" + target;
-  const subject = (change.scope === "group" ? "everyone in group " : "user ") + change.id;
-  return change.action === "allow"
-    ? "Allow " + subject + " to use the bot, including running local commands and reading and writing files."
-    : "Revoke " + (change.scope === "group" ? "group" : "individual") + " access for " + subject + ". Other grants remain unchanged.";
+export function describeChange(change: ManagementChange, chat: string, target: string, locale?: Locale): string {
+  const t = ui(locale);
+  if (change.action === "set-target") return t.replaceTarget(chat);
+  if (change.action === "stop-here") return t.stopHere(chat);
+  if (change.action === "clear-target") return t.clearAll + "\n" + target;
+  const group = change.scope === "group";
+  const subject = group ? t.everyone(change.id) : t.individual(change.id);
+  return change.action === "allow" ? t.allowSubject(subject)
+    : t.denySubject(group ? t.groupAccess : t.individualAccess, subject);
+}
+
+export function changeResult(change: ManagementChange, hasGroups: boolean, locale?: Locale): string {
+  const t = ui(locale);
+  if (change.action === "set-target") return t.targetSet;
+  if (change.action === "stop-here" || change.action === "clear-target") return t.cleared;
+  const who = change.scope === "group" ? t.thisGroup : change.id;
+  if (change.action === "allow") return t.granted(who);
+  return t.revoked(who) + (change.scope === "user" && hasGroups ? t.groupStill : "");
 }

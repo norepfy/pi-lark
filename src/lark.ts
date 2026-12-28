@@ -1,3 +1,4 @@
+import { ui, UiError } from "./i18n.ts";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
@@ -107,7 +108,7 @@ export class LarkTransport implements BotTransport {
     this.onDisconnect = onDisconnect;
     this._state = "starting";
     const ready = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => this.failStart("Lark connection timed out. Check the network and try again."), START_TIMEOUT_MS);
+      const timer = setTimeout(() => this.failStart(ui(this.config.locale).startTimeout), START_TIMEOUT_MS);
       this.pendingStart = { resolve, reject, timer };
     });
     try {
@@ -119,9 +120,9 @@ export class LarkTransport implements BotTransport {
         this.botOpenId = info.bot.open_id;
         if (this._state === "starting") await this.ws.start({ eventDispatcher: this.dispatcher });
       })().catch((error) => this.failStart(error instanceof PermissionPolicyError
-        ? error : "Could not start the Lark connection. Check the network and app credentials."));
+        ? error : ui(this.config.locale).startFailed));
     } catch {
-      this.failStart("Could not start the Lark connection. Check the network and app credentials.");
+      this.failStart(ui(this.config.locale).startFailed);
     }
     return ready;
   }
@@ -129,7 +130,7 @@ export class LarkTransport implements BotTransport {
   async stop(): Promise<void> {
     if (this._state === "stopped") return;
     if (this._state === "starting") {
-      this.failStart("Lark connection stopped."); // also force-closes exactly once
+      this.failStart(ui(this.config.locale).startStopped); // also force-closes exactly once
       return;
     }
     this._state = "stopped"; // ignores late SDK callbacks and prevents reconnect resurrection
@@ -349,12 +350,11 @@ export class LarkTransport implements BotTransport {
 
   private connectionFailed(): void {
     if (this._state === "stopped") return;
-    const message = "Lark connection failed. Check the network and app configuration.";
-    if (this._state === "starting") this.failStart(message);
+    if (this._state === "starting") this.failStart(ui(this.config.locale).connectFailed);
     else {
       const notify = this.onDisconnect;
       void this.stop();
-      this.report(message);
+      this.report(new UiError(t => t.connectFailed));
       notify?.();
     }
   }
@@ -556,9 +556,9 @@ export class LarkTransport implements BotTransport {
     return new DeliveryError(message, unanswered || !rejected);
   }
 
-  private report(message: string): void {
+  private report(message: string | UiError): void {
     // Never expose SDK errors: they may include request details or credentials.
-    try { this.onError(new Error(message)); } catch { /* reporting must not break transport */ }
+    try { this.onError(typeof message === "string" ? new Error(message) : message); } catch { /* reporting must not break transport */ }
   }
 }
 

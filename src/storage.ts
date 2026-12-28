@@ -1,3 +1,4 @@
+import { UiError } from "./i18n.ts";
 import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
@@ -54,7 +55,7 @@ export function isUserOpenId(value: unknown): value is string {
 
 function validateAdminId(value: unknown): string | undefined {
   if (value === undefined || isUserOpenId(value)) return value;
-  throw new Error("Invalid bot configuration: adminId must be a user open_id.");
+  throw new UiError(t => t.badAdmin);
 }
 
 export function validateCredentials(value: unknown) {
@@ -63,7 +64,7 @@ export function validateCredentials(value: unknown) {
     (c.brand !== "feishu" && c.brand !== "lark") ||
     typeof c.appId !== "string" || !/^cli_[a-zA-Z0-9_-]+$/.test(c.appId) ||
     typeof c.appSecret !== "string" || !c.appSecret.trim() || c.appSecret.length > 4096) {
-    throw new Error("Invalid bot configuration: check the brand, App ID starting with cli_, and App Secret.");
+    throw new UiError(t => t.badConfig);
   }
   return { brand: c.brand, appId: c.appId, appSecret: c.appSecret } as const;
 }
@@ -71,18 +72,19 @@ export function validateCredentials(value: unknown) {
 export function validateConfig(value: unknown): BotConfig {
   const credentials = validateCredentials(value);
   const c = value as Partial<Record<keyof BotConfig, unknown>>;
-  if (c.version !== 2) throw new Error("Invalid bot configuration: only version 2 is supported. Back up and move the old config.json, then run /lark link.");
+  if (c.version !== 2) throw new UiError(t => t.badVersion);
   const adminId = validateAdminId(c.adminId);
   if (c.groups !== undefined && (!Array.isArray(c.groups) ||
     c.groups.some((id) => typeof id !== "string" || !/^oc_[A-Za-z0-9_-]{1,125}$/.test(id)))) {
-    throw new Error("Invalid bot configuration: groups must be an array of group chat IDs.");
+    throw new UiError(t => t.badGroups);
   }
   if (!Array.isArray(c.allowlist) || c.allowlist.some((user) => typeof user !== "string" || !user || user.length > 256)) {
-    throw new Error("Invalid bot configuration: allowlist must be an array of user ID strings.");
+    throw new UiError(t => t.badUsers);
   }
   const pushTarget = c.pushTarget === null ? null : validatePushTarget(c.pushTarget);
   return {
     version: 2, ...credentials,
+    ...(c.locale === "en" || c.locale === "zh" ? { locale: c.locale } : {}),
     ...(c.domain === "feishu" || c.domain === "lark" ? { domain: c.domain } : {}),
     ...(adminId ? { adminId } : {}),
     ...(c.groups ? { groups: [...new Set(c.groups as string[])].sort() } : {}),
@@ -116,7 +118,7 @@ export async function readConfigSnapshot(stateDir: string, repairPermissions = t
       if (before.dev !== after.dev || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs ||
         before.size !== after.size || Buffer.byteLength(raw) !== after.size) continue;
       let parsed: unknown;
-      try { parsed = JSON.parse(raw); } catch { throw new Error(`Invalid JSON in private file: ${path}`); }
+      try { parsed = JSON.parse(raw); } catch { throw new UiError(t => t.badJson(path)); }
       const config = validateConfig(parsed);
       return { config, fingerprint: `${after.dev}:${after.ino}:${after.mtimeMs}:${after.size}` };
     } finally { await handle.close(); }
@@ -130,7 +132,7 @@ function validatePushTarget(value: unknown): PushTarget {
     typeof target.appId !== "string" || !target.appId ||
     typeof target.chatId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(target.chatId) ||
     (target.chatType !== "p2p" && target.chatType !== "group")) {
-    throw new Error("Invalid bot configuration: check pushTarget appId, chatId and chatType.");
+    throw new UiError(t => t.badTarget);
   }
   return { version: 1, appId: target.appId, chatId: target.chatId, chatType: target.chatType,
     setBy: typeof target.setBy === "string" ? target.setBy : "",
@@ -223,7 +225,7 @@ async function withConfigLock<T>(stateDir: string, fn: () => Promise<T>): Promis
           continue;
         } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
       }
-      if (Date.now() > deadline) throw new Error("Configuration is busy. Try again later.");
+      if (Date.now() > deadline) throw new UiError(t => t.configBusy);
       await sleep(5 + Math.floor(Math.random() * 15));
     }
     return await fn();
@@ -248,7 +250,7 @@ async function cleanupStaleTemps(stateDir: string): Promise<void> {
 export async function updateConfig(stateDir: string, mutate: (config: BotConfig) => void): Promise<BotConfig> {
   return withConfigLock(stateDir, async () => {
     const current = await loadConfig(stateDir);
-    if (!current) throw new Error("Bot configuration missing. Connect the bot first.");
+    if (!current) throw new UiError(t => t.configMissing);
     const draft = structuredClone(current);
     mutate(draft);
     const next = validateConfig(draft);
@@ -267,7 +269,7 @@ export async function saveCredentials(stateDir: string, credentials: Pick<BotCon
     // Choose the first verified scanner under the same lock as the credential write.
     const next = validateConfig({
       version: 2, brand: credentials.brand, appId: credentials.appId, appSecret: credentials.appSecret,
-      domain: credentials.domain ?? sameApp?.domain,
+      locale: existing?.locale, domain: credentials.domain ?? sameApp?.domain,
       adminId: sameApp?.adminId ?? adminId, groups: sameApp?.groups,
       allowlist: sameApp?.allowlist ?? [],
       pushTarget: sameApp?.pushTarget ?? null, commands: existing?.commands ?? {},
@@ -332,7 +334,7 @@ export async function inspectLock(stateDir: string): Promise<{ state: "none" | "
   } catch (error) { return { state: isMissing(error) ? "none" : "invalid" }; }
 }
 
-export class ControllerBusy extends Error {}
+export class ControllerBusy extends UiError {}
 
 /** Atomically claim the project; recover only a provably dead owner under a recovery mutex. */
 export async function acquireLock(stateDir: string): Promise<(() => Promise<void>) & { token: string }> {
@@ -346,10 +348,10 @@ export async function acquireLock(stateDir: string): Promise<(() => Promise<void
   try { await claim(); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    if ((await inspectLock(stateDir)).state !== "stale") throw new ControllerBusy("Lark controller already running or ownership unverified. Check the owner session.");
+    if ((await inspectLock(stateDir)).state !== "stale") throw new ControllerBusy(t => t.controllerBusy);
     const mutex = join(stateDir, "controller.recovery");
     try { await mkdir(mutex, { mode: 0o700 }); }
-    catch { throw new ControllerBusy("Controller recovery in progress or unverified. Try again later or inspect it manually."); }
+    catch { throw new ControllerBusy(t => t.recovering); }
     try {
       const before = await lstat(path);
       if (!before.isFile() || before.isSymbolicLink() || before.uid !== process.getuid?.() ||

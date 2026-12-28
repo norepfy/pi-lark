@@ -1,3 +1,4 @@
+import { UiError } from "./i18n.ts";
 import type { BotCommandConfig, IncomingMessage } from "./types.ts";
 
 const builtins = ["new", "stop", "model"] as const;
@@ -13,16 +14,16 @@ const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 export function validateCommands(value: unknown): Record<string, BotCommandConfig> {
   if (value === undefined) return {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid bot configuration: commands must be an object keyed by command name.");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new UiError(t => t.badCommands);
   const commands: Record<string, BotCommandConfig> = {};
   for (const [name, raw] of Object.entries(value)) {
     const spec = raw as { argv?: unknown } | null;
-    if (!COMMAND_NAME.test(name)) throw new Error("Invalid bot configuration: command names may contain only letters, digits, underscores and hyphens.");
-    if (isBuiltin(name.toLowerCase())) throw new Error(`Invalid bot configuration: /${name} is built in. Choose another name.`);
+    if (!COMMAND_NAME.test(name)) throw new UiError(t => t.badName);
+    if (isBuiltin(name.toLowerCase())) throw new UiError(t => t.reserved(name));
     if (!spec || typeof spec !== "object" || !Array.isArray(spec.argv) ||
       spec.argv.length === 0 || spec.argv.length > 64 ||
       spec.argv.some((arg) => typeof arg !== "string" || !arg || arg.length > 4096 || arg.includes("\0"))) {
-      throw new Error(`Invalid bot configuration: argv for ${name} must be a nonempty array of strings.`);
+      throw new UiError(t => t.badArgs(name));
     }
     commands[name] = { argv: [...spec.argv as string[]] };
   }

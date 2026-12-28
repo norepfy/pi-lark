@@ -1,3 +1,4 @@
+import { ui, type Locale } from "./i18n.ts";
 import { randomUUID } from "node:crypto";
 import { WorkspaceError } from "./oauth.ts";
 import { DeliveryError, type BotTransport } from "./types.ts";
@@ -5,6 +6,7 @@ import { DeliveryError, type BotTransport } from "./types.ts";
 const lifetime = 120_000;
 type Decision = "confirm" | "cancel" | "expired" | "aborted";
 interface Approval {
+  locale?: Locale;
   chat: string;
   sender: string;
   replyTo?: string;
@@ -25,7 +27,7 @@ function card(request: Approval, status: string, id?: string): object {
     body: { elements: [
       { tag: "div", text: plain(request.details) },
       { tag: "div", text: plain(status) },
-      ...(id ? [button(request.button, "confirm"), button("Cancel", "cancel")] : []),
+      ...(id ? [button(request.button, "confirm"), button(ui(request.locale).cancel, "cancel")] : []),
     ] },
   };
 }
@@ -49,14 +51,15 @@ export class ApprovalCards {
     execute: () => Promise<{ text: string; status: string }>): Promise<string> {
     if (!transport.sendCard) throw new WorkspaceError("Confirmation cards are unavailable in this chat. No action taken.");
     signal.throwIfAborted();
+    const t = ui(request.locale);
     const id = randomUUID();
-    const message = await transport.sendCard(request.chat, card(request, "Only the requester can confirm, within 2 minutes.", id), request.replyTo)
+    const message = await transport.sendCard(request.chat, card(request, t.onlySender, id), request.replyTo)
       .catch(error => {
         const reason = error instanceof DeliveryError ? error.message + " " : "";
         throw new WorkspaceError("Could not send the confirmation card. " + reason + "No action taken.");
       });
     if (!message) throw new WorkspaceError("No confirmation card ID received. No action taken.");
-    let status = "Interrupted. No action taken.";
+    let status = t.interrupted;
     try {
       const deadline = Date.now() + lifetime;
       const decision = await new Promise<Decision>(resolve => {
@@ -73,12 +76,12 @@ export class ApprovalCards {
         if (signal.aborted) abort();
       });
       if (decision !== "confirm") {
-        if (decision === "cancel") status = "Cancelled. No action taken.";
-        if (decision === "expired") status = "Confirmation timed out. No action taken.";
-        throw new WorkspaceError(status);
+        const key = decision === "cancel" ? "cancelled" : decision === "expired" ? "expired" : "interrupted";
+        status = t[key];
+        throw new WorkspaceError(ui("en")[key]);
       }
       signal.throwIfAborted();
-      status = "Outcome unknown. Check the result before proceeding.";
+      status = t.unknown;
       const result = await execute();
       status = result.status;
       return result.text;

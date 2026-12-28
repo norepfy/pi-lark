@@ -1,3 +1,4 @@
+import { ui } from "./i18n.ts";
 import { execFile } from "node:child_process";
 import type { ApprovalCards } from "./approval.ts";
 import { deletionTarget, deleteScopes, fileTitle, deleteConfirmed } from "./drive-delete.ts";
@@ -247,7 +248,8 @@ export class Workspace {
         await check();
         return text;
       };
-      const identity = user ? "your personal account" : "the bot";
+      const t = ui(config.locale);
+      const identity = user ? t.personal : t.bot;
       if (!target) {
         if (calendarDelete !== "confirm") {
           try { return { ok: true, text: await run(args) }; }
@@ -259,20 +261,20 @@ export class Workspace {
         await check();
         const details = operationDetails(args, token, config.appSecret);
         const text = await this.approvals.run(transport, {
-          chat, sender: senderId, title: "Confirm high-risk Lark action?", button: "Confirm",
-          details: `Acting as: ${identity}\nFull command arguments: ${details}\nThis may affect others or be irreversible. Check all targets.`,
+          locale: config.locale, chat, sender: senderId, title: t.highRisk, button: t.confirm,
+          details: t.arguments(identity, details),
         }, signal, async () => ({
           text: await run(calendarDelete ? args : [...args, "--yes"], true),
-          status: "Command returned. Verify the result and do not resubmit.",
+          status: t.returned,
         }));
         return { ok: true, text };
       }
       const title = await fileTitle(run, target);
       const label = title.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 200);
       const text = await this.approvals.run(transport, {
-        chat, sender: senderId, title: target.type === "folder" ? "Delete the entire folder and its contents?" : "Delete this Lark file?", button: "Delete",
-        details: `File: ${label}\nType: ${target.type}\nID: ${target.token}\nActing as: ${identity}`,
-      }, signal, () => deleteConfirmed(run, target, title));
+        locale: config.locale, chat, sender: senderId, title: target.type === "folder" ? t.deleteFolder : t.deleteFile, button: t.delete,
+        details: t.fileDetails(label, target.type, target.token, identity),
+      }, signal, () => deleteConfirmed(run, target, title, config.locale));
       return { ok: true, text };
     } catch (error) {
       if (error instanceof InvalidGrant) this.forget(key);

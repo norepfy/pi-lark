@@ -1,3 +1,4 @@
+import { ui, type Locale } from "./i18n.ts";
 import type { ModelSpec } from "./types.ts";
 
 export type ModelCardAction = { action: "providers" } | { action: "models"; provider: string; page: number } | { action: "set_model"; key: string };
@@ -14,25 +15,27 @@ function button(text: string, value: ModelCardAction, primary = false): object {
   return { tag: "button", text: { tag: "plain_text", content: text }, type: primary ? "primary" : "default", behaviors: [{ type: "callback", value }] };
 }
 
-export function modelPickerCard(models: readonly ModelSpec[], current?: ModelSpec, provider?: string, page = 0): object {
+export function modelPickerCard(models: readonly ModelSpec[], current?: ModelSpec, provider?: string, page = 0, locale?: Locale): object {
+  const t = ui(locale);
   const keys = [...models].map((model) => `${model.provider}/${model.id}`).sort();
   const currentKey = current && `${current.provider}/${current.id}`;
-  const elements: object[] = [{ tag: "markdown", content: `Current model: **${currentKey ?? "not set"}**` }];
+  const elements: object[] = [{ tag: "markdown", content: t.currentModel(`**${currentKey ?? t.notSet}**`) }];
   if (!provider) {
     const providers = [...new Set(keys.map((key) => key.split("/", 1)[0]!))];
     elements.push(...providers.map((name) => button(name, { action: "models", provider: name, page: 0 }, currentKey?.startsWith(`${name}/`))));
   } else {
     const choices = keys.filter((key) => key.startsWith(`${provider}/`));
     const pageSize = 8, pages = Math.max(1, Math.ceil(choices.length / pageSize)), safePage = Math.min(page, pages - 1);
-    elements.push({ tag: "markdown", content: `Provider: **${provider}** · Page ${safePage + 1}/${pages}` });
+    elements.push({ tag: "markdown", content: t.providerPage(provider, safePage + 1, pages) });
     elements.push(...choices.slice(safePage * pageSize, (safePage + 1) * pageSize).map((key) => button(key.slice(provider.length + 1), { action: "set_model", key }, key === currentKey)));
-    if (safePage > 0) elements.push(button("Previous", { action: "models", provider, page: safePage - 1 }));
-    if (safePage + 1 < pages) elements.push(button("Next", { action: "models", provider, page: safePage + 1 }));
-    elements.push(button("Back to providers", { action: "providers" }));
+    if (safePage > 0) elements.push(button(t.previous, { action: "models", provider, page: safePage - 1 }));
+    if (safePage + 1 < pages) elements.push(button(t.next, { action: "models", provider, page: safePage + 1 }));
+    elements.push(button(t.providers, { action: "providers" }));
   }
-  return { schema: "2.0", config: { update_multi: true }, header: { title: { tag: "plain_text", content: "Select a model" }, template: "blue" }, body: { elements } };
+  return { schema: "2.0", config: { update_multi: true }, header: { title: { tag: "plain_text", content: t.selectModel }, template: "blue" }, body: { elements } };
 }
 
-export function modelSelectedCard(model: ModelSpec): object {
-  return { schema: "2.0", header: { title: { tag: "plain_text", content: "Model switched" }, template: "green" }, body: { elements: [{ tag: "markdown", content: `Current Pi model: **${model.provider}/${model.id}**` }] } };
+export function modelSelectedCard(model: ModelSpec, locale?: Locale): object {
+  const t = ui(locale);
+  return { schema: "2.0", header: { title: { tag: "plain_text", content: t.modelSwitched }, template: "green" }, body: { elements: [{ tag: "markdown", content: t.piModel(`${model.provider}/${model.id}`) }] } };
 }
