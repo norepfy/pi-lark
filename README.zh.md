@@ -17,10 +17,10 @@
 需要 Node.js 22+、已配置模型的 Pi 和 [herdr](https://herdr.dev)。在信任的目标项目目录安装：
 
 ```sh
-pi install --local npm:pi-buff-lark
+pi install --local git:github.com/norepfy/pi-lark
 ```
 
-仅选择一种来源（Git 备选，也是 `pibuff` 使用的来源：`pi install --local git:github.com/norepfy/pi-lark`）。切换来源前，请先在原安装范围移除旧来源（`pi remove --local npm:pi-buff-lark` 或 `pi remove --local git:github.com/norepfy/pi-lark`）。
+以上是 `pibuff` 使用的 Git 来源。npm 版（`pi install --local npm:pi-buff-lark`）的 0.10.1 不含新的命令交互和待发回信改口。全局和项目请用同一来源。切换来源前，请先在原安装范围移除旧来源（`pi remove --local npm:pi-buff-lark` 或 `pi remove --local git:github.com/norepfy/pi-lark`）。
 
 <details>
 <summary>改用本地源码安装</summary>
@@ -66,7 +66,9 @@ pi install -l /absolute/path/to/pi-lark
 | 本机 | `/lark` | 查看连接状态 |
 | 本机 | `/lark push` | 查看本项目唯一的主动推送目标 |
 
-仅 `/help` 保留。其余五个默认入口均可改名、移除或单独恢复。用 `/demo help` → `/demo example` 查看可复制的配置与实际[示例源码](src/demo.ts)。`/thinking` 可能打开当前聊天的 Pi 标签页，但不发起模型推理。可点选或发送如 `/thinking high`，以 Pi 回读的实际等级为准。不展示私有推理，不改全局偏好。切换模型可能改变实际等级，切回原模型不保证恢复之前的选择。群成员共享群会话设置。参见[调整默认命令](SETUP.md#调整默认命令)。
+仅 `/help` 保留。省略 `defaults` 时启用 `["new","stop","model","thinking","demo"]`，设为 `[]` 则全部移除。显式配置的同名命令优先，不区分大小写。删除覆盖项后，仍在 `defaults` 中的入口会恢复。以斜杠开头的词（如 `/tmp`）会被当作命令；未知命令只显示帮助。讨论路径时请先写说明文字。
+
+用 `/demo help` → `/demo example` 查看可复制的配置与实际[示例源码](src/demo.ts)。`/thinking` 可能打开当前聊天的 Pi 标签页，但不发起模型推理。可点选或发送如 `/thinking high`，以 Pi 回读的实际等级为准。不展示私有推理，不改全局偏好。切换模型可能改变实际等级，切回原模型不保证恢复之前的选择。群成员共享群会话设置。参见[调整默认命令](SETUP.md#调整默认命令)。
 
 `access` 限制已获机器人授权的人能执行哪些动作。根级默认 `"authorized"`（管理员、个人获授权者，或在已授权群内按规则 @ 机器人的成员）；`"admin"` 仅限实际管理员。群内仍须 @ 机器人。子命令省略时继承，可显式覆盖为任一值。`/help` 和 `/命令 help` 只列当前可用项。规则按入口生效，同一操作有多个入口时须逐一限制或移除，包括随附入口。它不限制已授权者通过 Pi 使用本机的能力。
 

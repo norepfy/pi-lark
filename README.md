@@ -17,10 +17,10 @@ Turn Feishu / Lark DMs and group `@mentions` into isolated local [Pi](https://pi
 Requires Node.js 22+, Pi with a configured model, and [herdr](https://herdr.dev). Install inside a trusted target project:
 
 ```sh
-pi install --local npm:pi-buff-lark
+pi install --local git:github.com/norepfy/pi-lark
 ```
 
-Choose one source (Git alternative, also used by `pibuff`: `pi install --local git:github.com/norepfy/pi-lark`). Before switching sources, remove the old one first in its original scope (`pi remove --local npm:pi-buff-lark` or `pi remove --local git:github.com/norepfy/pi-lark`).
+This is the Git source used by `pibuff`. The npm alternative (`pi install --local npm:pi-buff-lark`) at 0.10.1 does not include the new command flows and changes to pending replies. Use the same source globally and in projects. Before switching sources, remove the old one first in its original scope (`pi remove --local npm:pi-buff-lark` or `pi remove --local git:github.com/norepfy/pi-lark`).
 
 <details>
 <summary>Install from a local checkout instead</summary>
