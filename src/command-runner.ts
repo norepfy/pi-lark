@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import type { BotCommandConfig } from "./types.ts";
 
-type UserCommandFailure = "spawn" | "timeout" | "limit" | "exit" | "aborted";
-type UserCommandResult = { ok: true; output: string } | { ok: false; failure: UserCommandFailure };
+type UserCommandFailure = "spawn" | "timeout" | "limit" | "aborted";
+type UserCommandResult = { ok: true; output: string } | { ok: false; failure: UserCommandFailure }
+  | { ok: false; failure: "exit"; status: string };
 
 interface RunOptions {
   cwd: string;
@@ -33,7 +33,7 @@ function redactOutput(text: string, ...appSecrets: string[]): string {
 }
 
 /** Run only the configured argv. Limit both output streams but never expose stderr to chat. */
-export function runCommand({ argv }: BotCommandConfig, options: RunOptions): Promise<UserCommandResult> {
+export function runCommand({ argv }: { argv: string[] }, options: RunOptions): Promise<UserCommandResult> {
   const { cwd, signal, timeoutMs = 15_000, maxBytes = 64 * 1024 } = options;
   if (signal.aborted) return Promise.resolve({ ok: false, failure: "aborted" });
   const initialSecret = options.appSecret();
@@ -67,10 +67,11 @@ export function runCommand({ argv }: BotCommandConfig, options: RunOptions): Pro
     child.stdout?.on("data", chunk => collect(chunk, true));
     child.stderr?.on("data", chunk => collect(chunk, false));
     child.once("error", () => { failure ??= "spawn"; });
-    child.once("close", code => {
+    child.once("close", (code, termination) => {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
-      if (failure || code !== 0) resolve({ ok: false, failure: failure ?? "exit" });
+      if (failure) resolve({ ok: false, failure });
+      else if (code !== 0) resolve({ ok: false, failure: "exit", status: String(termination ?? code) });
       else resolve({ ok: true, output: redactOutput(Buffer.concat(stdout).toString("utf8"), initialSecret, options.appSecret()) });
     });
   });

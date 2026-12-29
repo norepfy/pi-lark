@@ -162,7 +162,7 @@ export class LarkTransport implements BotTransport {
     });
     if (!created) {
       const id = await this.send(chatId, text);
-      return { update: value => this.update(id, value), close: async () => {} };
+      return { update: value => this.update(id, value), recall: () => this.recall(id), close: async () => {} };
     }
     this.cardKitRetryAt = 0;
     const card_id = created.data?.card_id;
@@ -194,11 +194,16 @@ export class LarkTransport implements BotTransport {
         const data = { ...stamp(), content: cardMarkdown(value) };
         await this.request(() => kit.cardElement.content({ path: { card_id, element_id }, data }), { kind: "card-update" });
       },
+      recall: () => this.recall(messageId),
       close: async () => {
         await setStreaming(false);
         debugLog("stream-closed", { messageId, card_id, sequence });
       },
     };
+  }
+
+  private async recall(message_id: string): Promise<void> {
+    await this.request(() => this.client.im.v1.message.delete({ path: { message_id } }), { kind: "recall" });
   }
 
   async update(messageId: string, text: string): Promise<void> { await this.updateCard(messageId, card(text)); }
@@ -259,6 +264,7 @@ export class LarkTransport implements BotTransport {
     const candidates: Array<ReferencedResource & { sourceMessageId: string }> =
       message.resourceReferences?.map((resource) => ({ ...resource, sourceMessageId: message.id })) ?? [];
     let base = message;
+    let plainParent = false;
     for (const sourceMessageId of [message.mergedForward ? message.id : undefined, message.parentMessageId]) {
       if (!sourceMessageId) continue;
       try {
@@ -281,6 +287,7 @@ export class LarkTransport implements BotTransport {
           try {
             if (merged && part.msg_type === "merge_forward") { lines.push("[Nested forward, expanded in chronological order]"); continue; }
             const content = JSON.parse(part.body.content);
+            if (!merged) plainParent = isPlainText(part.msg_type, content);
             const parsed = part.msg_type === "post" ? parsePost(content)
               : { text: quotedMessageText(content), resources: referencedResources(part.msg_type, content) };
             if (parsed.text) lines.push(merged ? JSON.stringify({ sender: part.sender?.id, text: parsed.text }) : parsed.text);
@@ -299,6 +306,10 @@ export class LarkTransport implements BotTransport {
         signal?.throwIfAborted();
         base = { ...base, preparationWarning: "referenced_message_unavailable" };
       }
+    }
+    // Cards, forwards and files can render as text even without an attachment cache.
+    if (message.managementText && message.parentMessageId && !plainParent) {
+      base = { ...base, managementText: undefined, mentionedUsers: undefined };
     }
     if (!this.attachmentCache || !candidates.length) return base;
     const attachments: NonNullable<IncomingMessage["attachments"]> = [];
@@ -500,7 +511,7 @@ export class LarkTransport implements BotTransport {
     throw this.failure();
   }
 
-  private async request(operation: () => Promise<any>, { kind, signal, beforeSend }: { kind?: "card-update" | "card-create"; signal?: AbortSignal; beforeSend?: BeforeSend } = {}): Promise<any> {
+  private async request(operation: () => Promise<any>, { kind, signal, beforeSend }: { kind?: "card-update" | "card-create" | "recall"; signal?: AbortSignal; beforeSend?: BeforeSend } = {}): Promise<any> {
     const denied = (code: unknown) => {
       if (kind !== "card-create" || Number(code) !== 99991672) return false;
       const notify = !this.cardKitRetryAt;
@@ -511,7 +522,8 @@ export class LarkTransport implements BotTransport {
     const limited = (code: unknown) => kind === "card-update" && [230429, 230020, 99991400].includes(Number(code));
     // A later rejection can't rule out delivery on an earlier unanswered attempt.
     let unanswered = false;
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const attempts = kind === "recall" ? 1 : MAX_ATTEMPTS;
+    for (let attempt = 0; attempt < attempts; attempt++) {
       let response: any;
       if (beforeSend) await beforeSend().catch(error => {
         if (unanswered && error instanceof DeliveryError) throw new DeliveryError(error.message, true);
@@ -525,7 +537,7 @@ export class LarkTransport implements BotTransport {
         const http = (error as any)?.response;
         if (denied(http?.data?.code)) return undefined;
         if (limited(http?.data?.code) || (kind === "card-update" && http?.status === 429)) throw new CardUpdateRateLimit();
-        if (attempt === MAX_ATTEMPTS - 1) throw this.failure(undefined, error, unanswered);
+        if (attempt === attempts - 1) throw this.failure(undefined, error, unanswered);
         unanswered ||= !Number.isSafeInteger(http?.data?.code);
         await delay(attempt, signal);
         continue;
@@ -535,7 +547,7 @@ export class LarkTransport implements BotTransport {
       if (limited(response?.code)) throw new CardUpdateRateLimit(); // scheduler backs off; HTTP layer logged the response
       // Generated SDK methods may swallow an HTTP exception and return undefined.
       // Treat that as a transport failure rather than a non-retryable business code.
-      if ((response != null && !RETRYABLE_CODES.has(response.code)) || attempt === MAX_ATTEMPTS - 1)
+      if ((response != null && !RETRYABLE_CODES.has(response.code)) || attempt === attempts - 1)
         throw this.failure(response, undefined, unanswered);
       unanswered ||= response == null;
       await delay(attempt, signal);
@@ -639,15 +651,19 @@ function delay(attempt: number, signal?: AbortSignal): Promise<void> {
 
 type ReferencedResource = NonNullable<IncomingMessage["resourceReferences"]>[number];
 
+function isPlainText(type: unknown, content: unknown): content is { text: string } {
+  return type === "text" && !!content && typeof content === "object" && "text" in content &&
+    typeof content.text === "string" && Object.keys(content).length === 1;
+}
+
 /**
- * Only direct text can carry management input. Match reserved platform keys
+ * Only the event's own text can carry management input. Match reserved platform keys
  * one-to-one with event mentions. All other text stays ordinary text.
  * Verified IDs follow message order, not SDK order.
  */
 function managementFields(message: any, content: unknown, botId?: string): Pick<IncomingMessage, "managementText" | "mentionedUsers"> {
-  if (!botId || message.message_type !== "text" || message.parent_id || message.root_id || message.thread_id ||
-      !content || typeof content !== "object" || !("text" in content) || typeof content.text !== "string" ||
-      Object.keys(content).length !== 1) return {};
+  if (!botId || !isPlainText(message.message_type, content)) return {};
+  if ([message.parent_id, message.root_id, message.thread_id].some(id => id != null && typeof id !== "string")) return {};
   const { mentions = [] } = message;
   if (!Array.isArray(mentions)) return {};
   const pending = new Map<string, string>();
@@ -661,18 +677,18 @@ function managementFields(message: any, content: unknown, botId?: string): Pick<
     ids.add(id);
   }
 
-  const mentionedUsers: string[] = [];
+  const mentionedUsers: Record<string, string> = {};
   let valid = true;
   const managementText = content.text.replace(/@_user_\d+(?!\w)/g, key => {
     const id = pending.get(key);
     if (!id) { valid = false; return key; }
     pending.delete(key);
     if (id === botId) return " ";
-    mentionedUsers.push(id);
+    mentionedUsers[key] = id;
     return key;
   }).trim();
   if (!valid || pending.size || !managementText) return {};
-  return { managementText, ...(mentionedUsers.length ? { mentionedUsers } : {}) };
+  return { managementText, ...(Object.keys(mentionedUsers).length ? { mentionedUsers } : {}) };
 }
 
 function parseText(value: unknown): { text: string; resources: ReferencedResource[] } {

@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { BotConfig, Endpoint, PushTarget } from "./types.ts";
-import { validateCommands } from "./commands.ts";
+import { validateCommands, validateDefaults } from "./commands.ts";
 
 export function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
@@ -89,6 +89,7 @@ export function validateConfig(value: unknown): BotConfig {
     ...(adminId ? { adminId } : {}),
     ...(c.groups ? { groups: [...new Set(c.groups as string[])].sort() } : {}),
     allowlist: [...new Set(c.allowlist as string[])].filter((id) => id !== adminId).sort(), pushTarget,
+    ...(c.defaults === undefined ? {} : { defaults: validateDefaults(c.defaults) }),
     commands: validateCommands(c.commands),
   };
 }
@@ -272,7 +273,7 @@ export async function saveCredentials(stateDir: string, credentials: Pick<BotCon
       locale: existing?.locale, domain: credentials.domain ?? sameApp?.domain,
       adminId: sameApp?.adminId ?? adminId, groups: sameApp?.groups,
       allowlist: sameApp?.allowlist ?? [],
-      pushTarget: sameApp?.pushTarget ?? null, commands: existing?.commands ?? {},
+      pushTarget: sameApp?.pushTarget ?? null, defaults: existing?.defaults, commands: existing?.commands ?? {},
     });
     await ensureIgnore(dirname(stateDir));
     await writePrivateJson(join(stateDir, "config.json"), next);

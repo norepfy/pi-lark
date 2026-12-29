@@ -6,10 +6,16 @@ export class CardUpdateRateLimit extends Error {
   constructor() { super("Lark rate-limited card updates."); }
 }
 
-export interface BotCommandConfig {
-  /** Fixed argv executed directly without a shell; user chat content is never appended. */
-  argv: string[];
-}
+/** Fixed arguments only. Neither chat text nor a callback supplies an executable or action. */
+export type CommandAction = ({ argv: string[] } | { action: string }) & {
+  description?: string;
+  access?: "authorized" | "admin";
+  ownerId?: string;
+  account?: string;
+};
+export type BotCommandConfig = CommandAction & {
+  subcommands?: Record<string, CommandAction>;
+};
 
 /** .pi/lark/config.json is the sole source of truth. */
 export interface BotConfig {
@@ -24,6 +30,7 @@ export interface BotConfig {
   groups?: string[];
   allowlist: string[];
   pushTarget: PushTarget | null;
+  defaults?: string[];
   commands: Record<string, BotCommandConfig>;
 }
 
@@ -52,7 +59,7 @@ export interface IncomingMessage {
   /** Only direct plain-text events may supply management input. */
   managementText?: string;
   /** Verified platform mentions only, excluding the current bot. */
-  mentionedUsers?: string[];
+  mentionedUsers?: Record<string, string>;
   /** The directly quoted/replied-to message, if any. */
   parentMessageId?: string;
   /** Resolve a merged forward by its own event ID only after authorization. */
@@ -105,6 +112,11 @@ export class DeliveryError extends Error {
 
 export interface ChatReply { text?: string; path?: string; name?: string }
 
+// A one-use return can carry a whole answer; the controller chunks it for transport.
+export function validReturn(text: unknown): text is string {
+  return typeof text === "string" && !!text.trim() && Buffer.byteLength(text) <= 256_000;
+}
+
 // One text card, optionally preceded by one file. Never truncate a reply.
 export function checkReply({ text, path, name }: ChatReply): string | undefined {
   if (text === undefined && path === undefined) return "Provide text or a file path.";
@@ -117,8 +129,9 @@ export function checkReply({ text, path, name }: ChatReply): string | undefined 
 }
 
 export type WorkerRequest<Origin = { senderId: string; chatId?: string }> =
-  | ({ action: "manage"; operation: string; management?: IncomingMessage } & Origin)
-  | ({ action: "entry"; preview?: string; replyText?: string } & Origin)
+  | ({ action: "manage"; operation: string; targets?: string[]; management?: IncomingMessage } & Origin)
+  | ({ action: "command"; name: string; input?: string } & Origin)
+  | ({ action: "entry"; preview?: string; replyText?: string; interrupted?: boolean } & Origin)
   | ({ action: "workspace" } & WorkspaceCommand & Origin)
   | { action: "push"; text: string }
   | ({ action: "reply" } & ChatReply & Partial<Origin>);
@@ -128,9 +141,12 @@ export interface WorkerResponse { ok: boolean; text: string }
 export type WorkerEvent =
   | { type: "progress"; text: string }
   | { type: "text"; text: string }
+  /** Empty successful text retires the current preview without posting an answer. */
   | { type: "done"; text: string; error?: boolean };
 
 export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType"> & {
+  /** Opaque prefix for referencing this turn's verified mentions later. */
+  mentionPrefix?: string;
   /** Controller-only evidence for a single proposal, never supplied by the worker. */
   management?: IncomingMessage;
 };
@@ -147,7 +163,17 @@ export interface ConversationWorker {
 
 export interface ModelSpec { provider: string; id: string }
 
+export interface ThinkingChange { model: ModelSpec; level: string; runId?: string }
+export interface ThinkingState {
+  runId?: string;
+  model?: ModelSpec;
+  level: string;
+  levels: string[];
+  applied?: boolean;
+}
+
 export interface WorkerFactory {
+  thinking?(key: string, change?: ThinkingChange): Promise<ThinkingState>;
   list?(): Array<{ userId: string; paneId?: string; sessionFile: string; connected: boolean }>;
   open(userId: string): Promise<ConversationWorker>;
   /** Delete only this conversation's saved Pi history and close its pane. */
@@ -160,6 +186,8 @@ export interface WorkerFactory {
 
 export interface ReplyStream {
   update(text: string): Promise<void>;
+  /** Recall only the bot message created for this preview. */
+  recall?(): Promise<void>;
   close(): Promise<void>;
 }
 

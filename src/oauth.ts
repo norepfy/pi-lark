@@ -1,3 +1,4 @@
+import { permitted, routes, sessionAction } from "./commands.ts";
 import { ui } from "./i18n.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DOMAINS, OPEN_DOMAINS, scopeApplyUrl } from "./registration.ts";
@@ -45,7 +46,9 @@ export async function authorizeUser(
   const deadline = Date.now() + Math.min(300, Number(device.expires_in ?? 240)) * 1000;
   let interval = Math.max(1, Number(device.interval) || 5);
   if (Date.now() >= deadline) throw expired;
-  await send(t.authorize(link, code, scopes.join(", ")));
+  const stop = Object.entries(routes(config)).find(([, def]) =>
+    sessionAction(def) === "stop" && permitted(def, config, sender))?.[0];
+  await send(t.authorize(link, code, scopes.join(", "), stop));
   while (Date.now() + interval * 1000 < deadline) {
     await sleep(interval * 1000, undefined, { signal });
     if (Date.now() >= deadline) break;

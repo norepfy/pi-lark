@@ -9,9 +9,9 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { privateDir, STATE_DIR_NAME, writePrivateJson } from "./storage.ts";
-import { isManagementQuery } from "./management.ts";
-import { checkReply, MAX_PUSH_BYTES } from "./types.ts";
-import type { BotConfig, ConversationWorker, ModelSpec, Sender, WorkerEvent, WorkerFactory, WorkerRequest, WorkerResponse } from "./types.ts";
+import { noManagementRequest } from "./management.ts";
+import { checkReply, MAX_PUSH_BYTES, validReturn } from "./types.ts";
+import type { BotConfig, ConversationWorker, ModelSpec, ThinkingChange, ThinkingState, Sender, WorkerEvent, WorkerFactory, WorkerRequest, WorkerResponse } from "./types.ts";
 
 import { closeSurface, createSurface, nameAgent } from "./herdr.ts";
 
@@ -37,8 +37,13 @@ function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined 
   const senderId = sender?.userId;
   if (message.action === "manage" && sender?.management && typeof message.operation === "string") {
     const { management, userId, chatId } = sender;
-    if (!isManagementQuery(message.operation)) delete sender.management;
-    return { action: "manage", operation: message.operation, senderId: userId, chatId, management };
+    return { action: "manage", operation: message.operation, targets: message.targets, senderId: userId, chatId, management };
+  }
+  if (message.action === "command") {
+    const { name, input } = message;
+    if (!sender?.userId || typeof name !== "string" || !/^[\w.-]{1,128}$/.test(name) ||
+        (input !== undefined && (typeof input !== "string" || input.length > 128))) return;
+    return { action: "command", senderId: sender.userId, chatId: sender.chatId, name, input };
   }
   if (message.action === "entry") {
     const { preview } = message;
@@ -72,6 +77,14 @@ function sessionKey(appId: string, userId: string): string {
 function sessionPath(options: HerdrWorkersOptions, userId: string): string {
   return resolve(options.stateDir ?? join(options.cwd, ".pi", STATE_DIR_NAME), "sessions", `${sessionKey(options.appId, userId)}.jsonl`);
 }
+// Pi defers creating session files until a conversation starts. A selection
+// made before the first prompt must be persisted by the worker too.
+async function ensureSession(path: string, cwd: string) {
+  await privateDir(dirname(path));
+  if (!existsSync(path)) await writeFile(path,
+    `${JSON.stringify(SessionManager.inMemory(cwd).getHeader())}\n`, { flag: "wx", mode: 0o600 });
+}
+
 function savedModel(path: string): ModelSpec | undefined {
   if (!existsSync(path)) return;
   const entry = SessionManager.open(path).getBranch().reverse().find((entry) => entry.type === "model_change");
@@ -133,7 +146,7 @@ class PaneWorker implements ConversationWorker {
   // A reply grant survives release of the initiating turn, not the pane.
   private readonly replies = new Map<string, Pick<Sender, "userId" | "chatId">>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
-  private readonly deliveries = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
+  private readonly deliveries = new Map<string, { resolve: (state?: ThinkingState) => void; reject: (error: Error) => void }>();
   constructor(private options: HerdrWorkersOptions, private userId: string) {
     this.sessionFile = sessionPath(options, userId);
   }
@@ -168,7 +181,7 @@ class PaneWorker implements ConversationWorker {
   private async prepareAndLaunch(runId: string, token: string, resolveReady: () => void): Promise<void> {
     try { if (!(await stat(this.options.cwd)).isDirectory()) throw new Error(); }
     catch { throw new Error("Pi worker project directory is unavailable"); }
-    await privateDir(dirname(this.sessionFile)); this.checkOpen();
+    await ensureSession(this.sessionFile, this.options.cwd); this.checkOpen();
     this.tempDir = await mkdtemp(join(tmpdir(), "pi-lark-")); this.checkOpen();
     const socketPath = join(this.tempDir, "controller.sock");
     this.server = createServer((socket) => this.accept(socket, runId, token, resolveReady));
@@ -198,7 +211,9 @@ class PaneWorker implements ConversationWorker {
     const args = ["--session", this.sessionFile, "-e", extension];
     const model = savedModel(this.sessionFile) ?? this.options.model;
     if (model) args.push("--model", `${model.provider}/${model.id}`);
-    if (this.options.thinkingLevel) args.push("--thinking", this.options.thinkingLevel);
+    const saved = SessionManager.open(this.sessionFile).getBranch().reverse().find(entry => entry.type === "thinking_level_change");
+    const level = saved?.thinkingLevel ?? this.options.thinkingLevel;
+    if (level) args.push("--thinking", level);
     const launchFile = join(this.tempDir, "launch.json");
     await writePrivateJson(launchFile, { cli: piCliPath(), args, cwd: this.options.cwd, env: childEnv });
     this.checkOpen();
@@ -259,9 +274,15 @@ class PaneWorker implements ConversationWorker {
   }
   interrupt(): Promise<void> {
     this.revokeReplies();
-    return this.deliver({ type: "abort" });
+    return this.deliver({ type: "abort" }).then(() => {});
   }
-  private async deliver(payload: { type: "prompt" | "abort"; text?: string; sender?: Sender }): Promise<void> {
+  async thinking(change?: ThinkingChange): Promise<ThinkingState> {
+    const state = await this.deliver({ type: "thinking", change });
+    if (!state || !Array.isArray(state.levels) || typeof state.level !== "string") throw new Error("No thinking state from Pi");
+    return state;
+  }
+  private async deliver(payload: { type: "prompt" | "abort" | "thinking"; text?: string; sender?: Sender;
+    change?: ThinkingChange }): Promise<ThinkingState | undefined> {
     if (!this.isConnected()) throw new Error("Pi worker is not connected");
     const { sender } = payload;
     const id = randomBytes(12).toString("hex");
@@ -271,10 +292,11 @@ class PaneWorker implements ConversationWorker {
     }
     let timer: NodeJS.Timeout | undefined;
     try {
-      await new Promise<void>((resolve, reject) => {
+      return await new Promise<ThinkingState | undefined>((resolve, reject) => {
         this.deliveries.set(id, { resolve, reject });
         timer = setTimeout(() => reject(new Error("Pi worker handoff timed out; delivery is uncertain, not retried")), 10_000);
-        const origin = sender && { userId: sender.userId, chatId: sender.chatId, chatType: sender.chatType };
+        const origin = sender && { userId: sender.userId, chatId: sender.chatId, chatType: sender.chatType,
+          mentionPrefix: sender.mentionPrefix };
         this.socket!.write(`${JSON.stringify({ ...payload, locale: this.options.locale?.(), sender: origin, id })}\n`, (error) => {
           if (error) reject(new Error("Pi worker handoff failed; delivery is uncertain, not retried"));
         });
@@ -292,6 +314,7 @@ class PaneWorker implements ConversationWorker {
       this.replies.set(message.id, { userId: sender.userId, chatId: sender.chatId });
       return;
     }
+    if (message.type === "discard") { this.replies.delete(message.token); return; }
     if (message.type === "release") {
       if (this.senders.delete(message.id)) {
         for (const request of this.requests.values())
@@ -303,7 +326,7 @@ class PaneWorker implements ConversationWorker {
     if (message.type === "request") { void this.respond(message); return; }
     if (message.type === "accepted" || message.type === "rejected") {
       const pending = this.deliveries.get(message.id);
-      if (message.type === "accepted") pending?.resolve();
+      if (message.type === "accepted") pending?.resolve(message.state);
       else pending?.reject(new Error("Pi worker could not hand off the message; not retried"));
       return;
     }
@@ -322,19 +345,29 @@ class PaneWorker implements ConversationWorker {
     let response: WorkerResponse = { ok: false, text: "The controller does not support this request." };
     try {
       let request: WorkerRequest | undefined;
-      if (message.action === "resume") {
-        const grant = this.replies.get(message.token);
-        // Consume before awaiting the controller's live identity/permission check.
-        this.replies.delete(message.token);
-        if (grant && typeof message.text === "string" && !checkReply({ text: message.text })) {
-          request = { action: "entry", senderId: grant.userId, chatId: grant.chatId, replyText: message.text };
+      if (["resume", "check-return", "interrupted", "end-return"].includes(message.action)) {
+        let grant = this.replies.get(message.token);
+        if (message.action === "check-return" && message.deliveryId !== undefined) {
+          const caller = this.senders.get(message.deliveryId);
+          if (!caller || caller.repliesStopped || caller.userId !== grant?.userId || caller.chatId !== grant.chatId)
+            grant = undefined;
+        }
+        const final = message.action === "resume";
+        // Only a remote interruption leaves a possible later answer.
+        if (final || message.action === "end-return") this.replies.delete(message.token);
+        if (grant && (!final || validReturn(message.text))) {
+          request = { action: "entry", senderId: grant.userId, chatId: grant.chatId,
+            ...(final ? { replyText: message.text } : message.action !== "check-return" && { interrupted: true }) };
+        } else {
+          response = { ok: false, text: grant ? "Invalid or oversized deferred answer. Nothing sent."
+            : "The original reply route is no longer active. Nothing sent." };
         }
       } else {
         const sender = this.senders.get(message.deliveryId);
         if (!sender?.repliesStopped || message.action === "workspace") request = parseRequest(message, sender);
       }
       if (!request && message.action === "manage")
-        response = { ok: false, text: "Ask the administrator to send a new, standalone text request in the original chat." };
+        response = { ok: false, text: noManagementRequest };
       if (request && this.options.onRequest) response = await this.options.onRequest(this.userId, request,
         AbortSignal.any([controller.signal, this.abort.signal]));
     } catch { response = { ok: false, text: "The controller could not process the request." }; }
@@ -380,7 +413,10 @@ export class HerdrWorkers implements WorkerFactory {
     if (!options.cwd || !options.appId) throw new Error("HerdrWorkers requires cwd and appId");
   }
   list(): PaneSnapshot[] { return [...this.entries.values()].filter((entry) => !entry.started || entry.worker.isConnected()).map((entry) => entry.worker.snapshot()); }
-  open(userId: string): Promise<ConversationWorker> {
+  async thinking(userId: string, change?: ThinkingChange) {
+    return (await this.open(userId)).thinking(change);
+  }
+  open(userId: string): Promise<PaneWorker> {
     if (this.closed) return Promise.reject(new Error("HerdrWorkers is closed"));
     const old = this.entries.get(userId);
     if (old && (old.worker.isConnected() || !old.started)) return old.promise;
@@ -412,15 +448,16 @@ export class HerdrWorkers implements WorkerFactory {
     await this.closeEntry(userId);
     await rm(sessionPath(this.options, userId), { force: true });
   }
-  async getModel(userId: string): Promise<ModelSpec | undefined> { return savedModel(sessionPath(this.options, userId)); }
+  async getModel(userId: string): Promise<ModelSpec | undefined> {
+    const worker = this.entries.get(userId)?.worker;
+    if (worker?.isConnected()) return (await worker.thinking()).model;
+    return savedModel(sessionPath(this.options, userId));
+  }
   async setModel(userId: string, model: ModelSpec): Promise<void> {
     if (this.closed) throw new Error("HerdrWorkers is closed");
     await this.closeEntry(userId);
     const path = sessionPath(this.options, userId);
-    await privateDir(dirname(path));
-    // Pi defers new files until a conversation starts; a model choice must survive even before the first prompt.
-    if (!existsSync(path)) await writeFile(path,
-      `${JSON.stringify(SessionManager.inMemory(this.options.cwd).getHeader())}\n`, { flag: "wx", mode: 0o600 });
+    await ensureSession(path, this.options.cwd);
     SessionManager.open(path).appendModelChange(model.provider, model.id);
   }
   close(): Promise<void> {

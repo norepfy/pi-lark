@@ -11,8 +11,15 @@ export function parseModelCardAction(value: unknown): ModelCardAction | undefine
   if (action.action === "set_model" && typeof action.key === "string") return { action: "set_model", key: action.key };
 }
 
-function button(text: string, value: ModelCardAction, primary = false): object {
+function button(text: string, value: ModelCardAction | { action: "set_thinking"; level: string }, primary = false): object {
   return { tag: "button", text: { tag: "plain_text", content: text }, type: primary ? "primary" : "default", behaviors: [{ type: "callback", value }] };
+}
+
+export function thinkingCard(text: string, levels: readonly string[] = [], current?: string): object {
+  return { schema: "2.0", config: { update_multi: true, enable_forward: false }, body: { elements: [
+    { tag: "div", text: { tag: "plain_text", content: text } },
+    ...levels.map(level => button(level, { action: "set_thinking", level }, level === current)),
+  ] } };
 }
 
 export function modelPickerCard(models: readonly ModelSpec[], current?: ModelSpec, provider?: string, page = 0, locale?: Locale): object {

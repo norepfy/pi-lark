@@ -1,3 +1,5 @@
+import demo from "./demo.ts";
+import { readFile } from "node:fs/promises";
 import { ui, UiError } from "./i18n.ts";
 import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
@@ -30,6 +32,10 @@ function inHerdr(): boolean {
 /** Loading only registers commands, tools and hooks; no sockets, timers or auth. */
 export default function larkBot(pi: ExtensionAPI): void {
   if (process.env.PI_LARK_WORKER === "1") return;
+  // Pi may preload a global copy before it selects the project extension.
+  // Only the selected copy receives session_start on the shared event bus.
+  demo(pi);
+  let removeSource: (() => void) | undefined;
   let t = ui();
   let controller: BotController | undefined;
   let release: ((() => Promise<void>) & { token: string }) | undefined;
@@ -216,12 +222,22 @@ export default function larkBot(pi: ExtensionAPI): void {
     try { await task; } finally { if (stopInFlight === task) stopInFlight = undefined; }
   }
   pi.on("session_shutdown", async (event, ctx) => {
+    removeSource?.();
     shuttingDown = true; setupAbort.abort(); clearInterval(statusTimer); unwatch?.();
     if (controller || peerStatus || missingPermissions) ctx?.ui.setStatus("lark", undefined);
     await restoringTask?.catch(() => {});
     await stop();
   });
   pi.on("session_start", async (_event, ctx) => {
+    removeSource?.();
+    removeSource = pi.events?.on("pi:command:v1", event => {
+      const request = event as { name: string; offer(handler: () => Promise<string>): void };
+      if (request.name !== "example.source") return;
+      request.offer(async () => {
+        const source = await readFile(new URL("./demo.ts", import.meta.url), "utf8");
+        return '```json\n{"commands":{"sample":{"action":"example.pick"}}}\n```\n```ts\n' + source + '```';
+      });
+    });
     if (ctx.mode !== "tui" || !ctx.isProjectTrusted() || !inHerdr() || shuttingDown) return;
     try {
       const cwd = await realpath(ctx.cwd);
@@ -234,9 +250,8 @@ export default function larkBot(pi: ExtensionAPI): void {
       ctx.ui.notify(error instanceof UiError ? error.render(t) : t.restoreFailed, "error");
     }
   });
-  // Every local Pi exposes the tool; non-owners send through the sole owner's
-  // outbound endpoint, so the controller remains the authority for target and rate.
-  registerPushTools(pi, { push: async (text, ctx) => {
+  // Herdr non-owners can push via the owner even if binding happens after startup.
+  if (inHerdr()) registerPushTools(pi, { push: async (text, ctx) => {
     if (!ctx.isProjectTrusted()) return { ok: false, text: "Trust the project before using Lark push." };
     if (!inHerdr() || shuttingDown) return { ok: false, text: "Run Pi in Herdr to use Lark push." };
     const cwd = await realpath(ctx.cwd);
@@ -428,7 +443,7 @@ export default function larkBot(pi: ExtensionAPI): void {
             onRequest: (key, request, signal) => served
               ? served.handleWorkerRequest(key, request, signal)
               : Promise.resolve({ ok: false, text: "Lark controller not ready." }) });
-          const instance = new BotController({ config, stateDir, transport, workers,
+          const instance = new BotController({ config, stateDir, transport, workers, events: pi.events,
             defaultModel: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
             availableModels: ctx.modelRegistry.getAvailable().map((model) => ({ provider: model.provider, id: model.id })),
             onError,
