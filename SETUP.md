@@ -73,7 +73,7 @@
 
 可信本机提供方订阅 `pi:command:v1`，匹配 `name` 时同步调用 `offer(handler)`，必须恰好一个响应。异步处理函数接收 `{account, signal, check, select, confirm}`，自行核对账号。用 `await select(title, options)` 获取从零起的序号，`await confirm(title, details)` 等本人确认，执行前 `await check()` 复核权限及配置，最后返回结果文本。每张卡限原聊天发起人两分钟内操作一次。取消、超时、撤权或检查失败必须停止，不可忽略异常或取消信号。本机代码受信任，这不是沙箱。
 
-需要模型也能调用时，提供方显式使用 `offer(handler, { model: true })`。受信任的工作会话扩展通过 [session entry](https://github.com/norepfy/pi-buff/blob/main/README.zh.md#session-entry) 调用 `current().command(name, input?, signal?)`。控制器要求唯一匹配的可用动作，反复核验当下授权和配置。处理函数自行验证 `input`（可选字符串，最多 128 字符），不能把它当作授权或确认；`await flow.model()` 可读取聊天模型引用。无需确认的变更提交后调用 `flow.committed()`，避免停止任务时漏报已生效的结果。撤权后仍不回传详情。此接口不开放任意进程、参数或会话控制。
+需要模型也能调用时，提供方显式使用 `offer(handler, { model: true })`。受信任的工作会话扩展通过 [session entry](https://github.com/norepfy/pi-buff/blob/main/README.zh.md#session-entry) 调用 `current().command(name, input?, signal?)`。获授权的用户或群可直接使用这些工具，不查 `commands`。对于要求本人绑定的工具，在配置顶层添加 `"accountBindings":{"example.spend":{"ownerId":"ou_REPLACE_ME","account":"REPLACE_ME"}}`。这不是准入授权：仅当发起人是该账号本人且在私聊时，提供方才会收到对应的 `flow.account`，由提供方独立核验。命令中的 `ownerId` 和 `account` 只用于显式命令，不会自动迁移。处理函数自行验证 `input`（可选字符串，最多 128 字符），不能把它当作授权或确认；`await flow.model()` 可读取聊天模型引用。无需确认的变更提交后调用 `flow.committed()`，避免停止任务时漏报已生效的结果。撤权后仍不回传详情。此接口不开放任意进程、参数或会话控制。
 
 ## 排查
 

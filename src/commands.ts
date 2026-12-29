@@ -127,20 +127,6 @@ function available(def: BotCommandConfig, message: IncomingMessage, config: BotC
   return { root: canUse(def) ? def : undefined, children };
 }
 
-// Resolve only a single, currently accessible extension action. No executable, binding,
-// session control or sender identity is supplied by the model.
-export function modelRoute(config: BotConfig, message: IncomingMessage, action: string) {
-  const matches = [];
-  for (const [name, def] of Object.entries(routes(config))) {
-    if (sessionAction(def)) continue;
-    const { root, children } = available(def, message, config);
-    for (const [arg, item] of [["", root] as const, ...Object.entries(children)]) {
-      if (item && "action" in item && item.action === action) matches.push({ name, arg, item });
-    }
-  }
-  return matches.length === 1 ? matches[0] : undefined;
-}
-
 export function help(message: IncomingMessage, config: BotConfig, locale?: Locale, only?: string) {
   const t = ui(locale);
   const lines = only ? [] : [t.helpText];

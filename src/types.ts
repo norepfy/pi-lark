@@ -31,6 +31,8 @@ export interface BotConfig {
   allowlist: string[];
   pushTarget: PushTarget | null;
   defaults?: string[];
+  /** Optional proof of account ownership for a tool, not a route or access grant. */
+  accountBindings?: Record<string, { ownerId: string; account: string }>;
   commands: Record<string, BotCommandConfig>;
 }
 

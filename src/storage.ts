@@ -81,6 +81,11 @@ export function validateConfig(value: unknown): BotConfig {
   if (!Array.isArray(c.allowlist) || c.allowlist.some((user) => typeof user !== "string" || !user || user.length > 256)) {
     throw new UiError(t => t.badUsers);
   }
+  const bindings = c.accountBindings;
+  if (bindings !== undefined && (!bindings || typeof bindings !== "object" || Array.isArray(bindings) ||
+    Object.entries(bindings).some(([name, item]) => !/^[\w.-]{1,128}$/.test(name) ||
+      !isUserOpenId(item?.ownerId) || typeof item.account !== "string" || !/^[\w.-]{1,128}$/.test(item.account) ||
+      Object.keys(item).some(key => key !== "ownerId" && key !== "account")))) throw new UiError(t => t.badConfig);
   const pushTarget = c.pushTarget === null ? null : validatePushTarget(c.pushTarget);
   return {
     version: 2, ...credentials,
@@ -90,6 +95,7 @@ export function validateConfig(value: unknown): BotConfig {
     ...(c.groups ? { groups: [...new Set(c.groups as string[])].sort() } : {}),
     allowlist: [...new Set(c.allowlist as string[])].filter((id) => id !== adminId).sort(), pushTarget,
     ...(c.defaults === undefined ? {} : { defaults: validateDefaults(c.defaults) }),
+    ...(bindings && { accountBindings: bindings as BotConfig["accountBindings"] }),
     commands: validateCommands(c.commands),
   };
 }
@@ -272,7 +278,7 @@ export async function saveCredentials(stateDir: string, credentials: Pick<BotCon
       version: 2, brand: credentials.brand, appId: credentials.appId, appSecret: credentials.appSecret,
       locale: existing?.locale, domain: credentials.domain ?? sameApp?.domain,
       adminId: sameApp?.adminId ?? adminId, groups: sameApp?.groups,
-      allowlist: sameApp?.allowlist ?? [],
+      allowlist: sameApp?.allowlist ?? [], accountBindings: sameApp?.accountBindings,
       pushTarget: sameApp?.pushTarget ?? null, defaults: existing?.defaults, commands: existing?.commands ?? {},
     });
     await ensureIgnore(dirname(stateDir));

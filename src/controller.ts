@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { CardUpdateRateLimit, DeliveryError } from "./types.ts";
 import { isMissing, readConfigSnapshot, readPrivateJson, updateConfig, writePrivateJson } from "./storage.ts";
-import { help, modelRoute, permitted, routes, sessionAction, matchConfiguredCommand, hasContext, type SessionAction, type ConfiguredCommandMatch } from "./commands.ts";
+import { help, permitted, routes, sessionAction, matchConfiguredCommand, hasContext, type SessionAction, type ConfiguredCommandMatch } from "./commands.ts";
 import { changeResult, MentionHistory, noManagementRequest, resolveManagement, type ManagementChange } from "./management.ts";
 import { MAX_PROMPT_BYTES, checkReply, validReturn, configuredPushTarget, type ChatReply, conversationKey, type BotConfig, type ThinkingState, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type Sender, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { thinkingCard, modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
@@ -285,6 +285,15 @@ function hasManagementBody(message: IncomingMessage): boolean {
     !message.preparationWarning && (!message.quotedText || !!message.parentMessageId);
 }
 
+interface SenderCall {
+  key: string;
+  senderId: string;
+  groupId?: string;
+  requiresAdmin: boolean;
+  accountChanged?: (config: BotConfig) => boolean;
+  revoked?: boolean;
+}
+
 export class BotController {
   private active = false;
   // Only the latest picker per chat is live. A reset or selection retires it.
@@ -308,7 +317,7 @@ export class BotController {
   private pendingBatch?: IncomingMessage[];
   private readonly workspace: Workspace;
   private readonly approvals = new ApprovalCards();
-  private readonly senderCalls = new Map<AbortController, { key: string; senderId: string; groupId?: string; requiresAdmin: boolean; allowed?: (config: BotConfig) => boolean }>();
+  private readonly senderCalls = new Map<AbortController, SenderCall>();
   private readonly channels = new Map<string, Channel>();
   private get pushTarget(): PushTarget | undefined {
     return configuredPushTarget(this.options.config);
@@ -399,9 +408,14 @@ export class BotController {
         this.channels.delete(key);
       }
     }
-    for (const [call, { senderId, groupId, requiresAdmin, allowed }] of this.senderCalls)
-      if ((allowed && !allowed(config)) || changed || (requiresAdmin && senderId !== config.adminId)
-          || !this.isAllowed(senderId, groupId, config)) call.abort();
+    for (const [call, access] of this.senderCalls) {
+      if (changed || (access.requiresAdmin && access.senderId !== config.adminId) ||
+          !this.isAllowed(access.senderId, access.groupId, config) || access.accountChanged?.(config)) {
+        // Unlike /stop, revocation also withholds receipts for work already committed.
+        access.revoked = true;
+        call.abort();
+      }
+    }
     for (const id of [previous.adminId, ...previous.allowlist])
       if (id && !this.isAllowed(id, undefined, config)) this.workspace.forget(id);
     const commands = routes(config);
@@ -910,34 +924,30 @@ export class BotController {
             ? "Command interrupted or access changed. Verify the outcome before retrying."
             : "Session or permissions changed. Please start the task again.");
       };
-      this.senderCalls.set(call, { key, senderId: request.senderId, groupId, requiresAdmin });
+      const access: SenderCall = { key, senderId: request.senderId, groupId, requiresAdmin };
+      this.senderCalls.set(call, access);
       try {
         if (request.action === "workspace") return await this.workspace.run(config, transport, key, chat, request, check, active);
         await check();
         if (request.action === "command") {
           const message: IncomingMessage = { id: "", text: "", chatId: chat, userId: request.senderId,
             chatType: group ? "group" : "p2p" };
-          const lookup = (cfg: BotConfig) => modelRoute(cfg, message, request.name);
-          const route = lookup(this.options.config);
-          if (!route) return { ok: false, text: "No unique authorized command for this action in this chat." };
-          // Changes can stop execution without revoking the right to learn the outcome
-          // of a confirmed or already committed operation. Revocation is sticky.
-          let committed = false, revoked = false;
-          const allowed = (cfg: BotConfig) => {
-            const current = lookup(cfg);
-            if (cfg.appSecret !== config.appSecret || cfg.brand !== config.brand ||
-                !this.isAllowed(request.senderId, groupId, cfg) || !current ||
-                current.item.ownerId !== route.item.ownerId || current.item.account !== route.item.account) revoked = true;
-            return !revoked && JSON.stringify(current) === JSON.stringify(route);
+          // Session admission and provider opt-in govern tools, never slash command routes.
+          // A binding identifies the account owner to the provider; it grants no access.
+          const accountFor = (cfg: BotConfig) => {
+            const binding = cfg.accountBindings?.[request.name];
+            return !group && binding?.ownerId === request.senderId ? binding.account : undefined;
           };
-          this.senderCalls.set(call, { key, senderId: request.senderId, groupId, requiresAdmin, allowed });
-          const { ok, text, chatText } = await runFlow(this.options.events, request.name, route.item.account, transport, message,
+          const account = accountFor(this.options.config);
+          access.accountChanged = cfg => accountFor(cfg) !== account;
+          let committed = false;
+          const { ok, text, chatText } = await runFlow(this.options.events, request.name, account, transport, message,
             this.approvals, config.locale, active, check, () => { committed = true; }, () => this.commandModel(key), request);
           if (!committed) await check();
           else {
             const checkReceipt = async () => {
               await this.syncConfig();
-              if (!this.active || revoked) throw new WorkspaceError("Command access changed. Verify the outcome before retrying.");
+              if (!this.active || access.revoked) throw new WorkspaceError("Command access changed. Verify the outcome before retrying.");
             };
             await checkReceipt();
             if (signal.aborted || this.channels.get(key) !== channel || channel.replies.get(request.senderId) !== grant) {
