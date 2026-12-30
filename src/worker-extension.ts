@@ -10,7 +10,7 @@ import { botBadge, MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type 
 const inputType = "lark";
 const MAX_FRAME_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
-type ResumeRequest = { action: "resume"; token: string; text: string }
+type ResumeRequest = { action: "resume"; token: string; text: string; next?: string }
   | { action: "check-return"; token: string; deliveryId?: string }
   | { action: "interrupted" | "end-return"; token: string };
 
@@ -297,7 +297,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
           },
           defer() {
             check();
-            const token = randomBytes(16).toString("hex");
+            let token = randomBytes(16).toString("hex");
             send({ type: "defer", id: token, deliveryId: id });
             const run = async (payload: ResumeRequest, signal: AbortSignal) => {
               signal.throwIfAborted();
@@ -305,6 +305,15 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
               if (!result.ok) throw Error(result.text);
             };
             const reply = Object.assign((text: string, signal: AbortSignal) => run({ action: "resume", token, text }, signal), {
+              // Each direct report consumes its own token. Only the controller
+              // can bind the successor to the original (still live) grant.
+              async report(text: string, signal: AbortSignal) {
+                const next = randomBytes(16).toString("hex");
+                const previous = token;
+                token = next;
+                deferred.set(reply, next);
+                await run({ action: "resume", token: previous, text, next }, signal);
+              },
               discard: () => send({ type: "discard", token }),
               check: (signal: AbortSignal) => run({ action: "check-return", token }, signal),
               interrupted: (signal: AbortSignal, terminal = false) => run({ action: terminal ? "end-return" : "interrupted", token }, signal),

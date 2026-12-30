@@ -365,9 +365,11 @@ class PaneWorker implements ConversationWorker {
             grant = undefined;
         }
         const final = message.action === "resume";
-        // Only a remote interruption leaves a possible later answer.
+        // Consume before I/O. A stopped or revoked grant cannot mint a successor.
         if (final || message.action === "end-return") this.replies.delete(message.token);
         if (grant && (!final || validReturn(message.text))) {
+          if (final && typeof message.next === "string" && /^[a-f0-9]{32}$/.test(message.next) &&
+              message.next !== message.token && !this.replies.has(message.next)) this.replies.set(message.next, grant);
           request = { action: "entry", senderId: grant.userId, chatId: grant.chatId,
             ...(final ? { replyText: message.text } : message.action !== "check-return" && { interrupted: true }) };
         } else {
