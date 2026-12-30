@@ -33,7 +33,7 @@ function card(request: Approval, status: string, id?: string): object {
     schema: "2.0", config: { update_multi: true, enable_forward: false },
     header: { title: plain(request.title), template: id ? "red" : "grey" },
     body: { elements: [
-      { tag: "div", text: plain(request.details) },
+      ...(request.details ? [{ tag: "div", text: plain(request.details) }] : []),
       { tag: "div", text: plain(status) },
       ...(id ? [...(request.choices?.map((_, i) => button(String(i + 1), i)) ?? [button(request.button, "confirm")]),
         button(ui(request.locale).cancel, "cancel")] : []),

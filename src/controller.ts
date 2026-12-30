@@ -899,7 +899,7 @@ export class BotController {
   /** The worker selects an operation. The controller verifies the sender and resolves the targets. */
   async handleWorkerRequest(key: string, request: WorkerRequest, signal = new AbortController().signal): Promise<WorkerResponse> {
     if (!this.active) return { ok: false, text: "The Lark bot is not listening." };
-    if (request.action === "workspace" || request.action === "entry" || request.action === "manage" || request.action === "command") {
+    if (request.action === "workspace" || request.action === "entry" || request.action === "manage" || request.action === "command" || request.action === "card") {
       const channel = this.channels.get(key), chat = channel?.chatId, { config, transport } = this.options;
       const t = ui(config.locale);
       const group = key.startsWith("group:");
@@ -918,7 +918,7 @@ export class BotController {
         await this.syncConfig();
         const current = this.options.config;
         if (active.aborted || !this.active || this.channels.get(key) !== channel || config.appSecret !== current.appSecret ||
-            ((request.action === "entry" || request.action === "command") && (!grant || channel.replies.get(request.senderId) !== grant)) ||
+            ((request.action === "entry" || request.action === "command" || request.action === "card") && (!grant || channel.replies.get(request.senderId) !== grant)) ||
             config.brand !== current.brand || (requiresAdmin && request.senderId !== current.adminId) || !this.isAllowed(request.senderId, groupId))
           throw new WorkspaceError(request.action === "command"
             ? "Command interrupted or access changed. Verify the outcome before retrying."
@@ -929,6 +929,19 @@ export class BotController {
       try {
         if (request.action === "workspace") return await this.workspace.run(config, transport, key, chat, request, check, active);
         await check();
+        if (request.action === "card") {
+          const { title, details, choices } = request.card;
+          const body = [details, ...(choices ?? []).map((label, i) => (i + 1) + ". " + label)].filter(Boolean).join("\n");
+          const text = await this.approvals.run(transport, {
+            chat, sender: request.senderId, locale: config.locale, title, details: body, choices, button: t.confirm,
+          }, active, async index => {
+            await check();
+            return choices ? { text: "Selected " + (index + 1) + ": " + choices[index], status: t.selected }
+              : { text: "Sender confirmed the displayed question.", status: t.confirmedAction };
+          });
+          await check();
+          return { ok: true, text };
+        }
         if (request.action === "command") {
           const message: IncomingMessage = { id: "", text: "", chatId: chat, userId: request.senderId,
             chatType: group ? "group" : "p2p" };
@@ -1015,13 +1028,6 @@ export class BotController {
               (notified ? "Chat notified." : "Could not confirm delivery of the failure notice.") };
           } finally { finish(); }
           return { ok: true, text: "Sent" };
-        } else if (request.preview !== undefined) {
-          await this.approvals.run(transport, {
-            locale: config.locale, chat, sender: request.senderId, title: t.confirmAction, details: request.preview, button: t.allowOnce,
-          }, active, async () => {
-            await check();
-            return { text: "", status: t.approvedOnce };
-          });
         }
         return { ok: true, text: "" };
       } catch (error) {

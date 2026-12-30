@@ -39,6 +39,15 @@ function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined 
     const { management, userId, chatId } = sender;
     return { action: "manage", operation: message.operation, targets: message.targets, senderId: userId, chatId, management };
   }
+  if (message.action === "card") {
+    const card = message.card;
+    if (!sender || !senderId || !card || typeof card !== "object" || Array.isArray(card)) return;
+    const text = (s: unknown, limit: number) => typeof s === "string" && !!s.trim() && s.length <= limit;
+    if (!text(card.title, 160) || (card.details !== undefined && !text(card.details, 3000)) ||
+        (card.choices !== undefined && (!Array.isArray(card.choices) || !card.choices.length ||
+        card.choices.length > 20 || !card.choices.every((s: unknown) => text(s, 160))))) return;
+    return { action: "card", senderId, chatId: sender.chatId, card };
+  }
   if (message.action === "command") {
     const { name, input } = message;
     if (!sender?.userId || typeof name !== "string" || !/^[\w.-]{1,128}$/.test(name) ||
@@ -46,10 +55,8 @@ function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined 
     return { action: "command", senderId: sender.userId, chatId: sender.chatId, name, input };
   }
   if (message.action === "entry") {
-    const { preview } = message;
-    if (!sender || !senderId ||
-        (preview !== undefined && (typeof preview !== "string" || !preview.trim() || preview.length > 5000))) return;
-    return { action: "entry", senderId, chatId: sender.chatId, preview };
+    if (!sender || !senderId) return;
+    return { action: "entry", senderId, chatId: sender.chatId };
   }
   if (message.action === "workspace") {
     const { args, userScopes } = message;

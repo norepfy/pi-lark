@@ -73,7 +73,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     };
     const timeout = payload.action === "workspace" || payload.action === "command" ? 24 * 60_000
       : payload.action === "reply" && payload.path ? 300_000
-      : payload.action === "reply" || payload.action === "resume" || (payload.action === "entry" && payload.preview) ? 150_000 : REQUEST_TIMEOUT_MS;
+      : payload.action === "reply" || payload.action === "resume" || payload.action === "card" ? 150_000 : REQUEST_TIMEOUT_MS;
     const timer = setTimeout(cancel, timeout);
     requests.set(id, (response) => {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
@@ -197,6 +197,22 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     },
   });
   if (socketPath) pi.registerTool({
+    name: "lark_card", label: "Lark card",
+    description: "Ask the current sender for confirmation (title, optional details) or one choice (add choices). Returns the reply without performing any other action.",
+    parameters: Type.Object({
+      title: Type.String({ minLength: 1, maxLength: 160 }),
+      details: Type.Optional(Type.String({ minLength: 1, maxLength: 3000 })),
+      choices: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 160 }), { minItems: 1, maxItems: 20 })),
+    }, { additionalProperties: false }),
+    async execute(_id, args, signal) {
+      signal?.throwIfAborted();
+      if (!forwardReply || !deliveryId) throw Error("A current Lark message is required.");
+      const response = await request({ action: "card", deliveryId, card: args }, signal);
+      if (!response.ok) throw Error(response.text);
+      return { content: [{ type: "text", text: response.text }], details: {} };
+    },
+  });
+  if (socketPath) pi.registerTool({
     name: "lark_manage",
     label: "Lark Bot Settings",
     description: "Admin only. Read project push settings (target-status) or management help (help). Change settings only on a direct, unambiguous request, not discussion, quotes, hypotheticals or one-off updates. set-here makes this chat the project's only push target, replacing any previous one. It cannot select a different chat. stop-here affects this chat only. Use clear-target only for explicit project-wide removal, even if the destination is elsewhere. For allow-user or deny-user select only intended people, including earlier mentions clarified by this admin. Exclude incidental and negated mentions. Ask if unclear. Use a separate call for each distinct operation. Group = this entire group. All settings changes take effect immediately. Do not request confirmation. Report the actual result.",
@@ -251,10 +267,10 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
             if (!result.ok) throw Error(result.text);
             return result.text;
           },
-          async authorize(preview?: string, signal?: AbortSignal) {
+          async authorize(signal?: AbortSignal) {
             check();
             signal?.throwIfAborted();
-            const result = await request({ action: "entry", deliveryId: id, preview }, signal);
+            const result = await request({ action: "entry", deliveryId: id }, signal);
             signal?.throwIfAborted();
             check();
             if (!result.ok) throw Error(result.text);

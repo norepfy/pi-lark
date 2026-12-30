@@ -20,7 +20,7 @@
 pi install --local git:github.com/norepfy/pi-lark
 ```
 
-以上是 `pibuff` 使用的 Git 来源。npm 版（`pi install --local npm:pi-buff-lark`）的 0.10.1 不含新的命令交互和待发回信改口。全局和项目请用同一来源。切换来源前，请先在原安装范围移除旧来源（`pi remove --local npm:pi-buff-lark` 或 `pi remove --local git:github.com/norepfy/pi-lark`）。
+以上是 `pibuff` 使用的 Git 来源。使用 npm 版（`pi install --local npm:pi-buff-lark`）请安装 0.11.0 或更新版本。Peer 和 Lark 请一起更新。**npm 和 Git 二选一，不要混装。全局和项目也要统一来源。** Pi 1.10 和 1.12 在受信任项目中会把混用的两种来源视为两个包，可能导致 `/lark` 命令不可用或动作提供方重复注册。切换来源前，请先在原安装范围移除旧来源（`pi remove --local npm:pi-buff-lark` 或 `pi remove --local git:github.com/norepfy/pi-lark`）。
 
 <details>
 <summary>改用本地源码安装</summary>
@@ -74,7 +74,9 @@ pi install -l /absolute/path/to/pi-lark
 
 `ownerId` 另限这位已授权用户本人私聊，`account` 要求同级填写 `ownerId`。放在根上限制整棵树，子命令不得换绑；只放在某个子命令上则仅限制该动作。管理员身份不能代替账号本人。
 
-获授权的用户或群可直接使用提供方已开放的会话工具，命令配置和权限只影响显式命令。工具自身的账号核验等约束仍然生效。选择和确认仍在原聊天完成，不开放命令行参数或会话控制。见[提供方接口](SETUP.md#自定义命令)。
+获授权的用户或群可直接使用提供方已开放的会话工具，命令配置和权限只影响显式命令。工具自身的账号核验等约束仍然生效。不开放命令行参数或会话控制。见[提供方接口](SETUP.md#自定义命令)。
+
+**通用卡片：**模型可用 `lark_card({title, details?})` 向原发送者提问，加 `choices` 做单选。卡片只返回反馈，不执行其他操作或签发审批凭证。是否询问、接下来做什么由模型决定。显式命令可独立使用选择和确认，无需模型。
 
 可设置默认动作、独立子命令、说明和仅限本人私聊的交互。`/命令 help` 查看用法，未知参数不会触发默认动作。无需模型，配置自动重载。更多说明见[授权示例、自定义命令与排查](SETUP.md#授权与推送)。
 
@@ -83,7 +85,7 @@ pi install -l /absolute/path/to/pi-lark
 <details>
 <summary>身份授权、高风险确认、媒体收取与进度转发</summary>
 
-- **可选联动：**获授权的私聊和群聊均为可信扩展提供 [`pi:session-entry` 入口](https://github.com/norepfy/pi-buff/blob/main/README.zh.md#session-entry)。配合 `pi-peer` 时，可直接查看在线联系人、发消息和追问。原发送者可以更改或取消尚未投递的回信，也能安排后台任务完成后再联系。设名、改名须由发起人在原聊天确认。群聊回信全群可见。长回信会分段发送；投递未确认时不自动重发。
+- **可选联动：**获授权的私聊和群聊均为可信扩展提供 [`pi:session-entry` 入口](https://github.com/norepfy/pi-buff/blob/main/README.zh.md#session-entry)。配合 `pi-peer` 时，可直接查看在线联系人、发消息和追问。原发送者可以更改或取消尚未投递的回信，也能安排后台任务完成后再联系。为当前会话设名或改名时直接生效，不弹确认卡。群聊回信全群可见。长回信会分段发送；投递未确认时不自动重发。
 - **会话隔离：**每位私聊用户、每个群各有一个 Pi 会话和 `herdr` 标签页。同群授权成员共享上下文，Pi 能区分发言者。
 - **工作区 CLI 与身份：**首次调用通过 npm 自动下载官方 `lark-cli`，不读写本机 CLI 登录。默认用机器人身份，群聊只用机器人；需要个人权限时，私聊会收到官方授权链接。电脑保持联网、Pi 在线即可，在手机上用同一账号确认后任务继续。拒绝或过期可重新发起，可用中断命令（默认 `/stop`）取消等待。应用缺权需管理员审批发布，资源须向对应身份共享。
 - **个人令牌：**只对自己发起的任务授权，不转发链接。相同权限的请求复用内存中的有效令牌；过期、重启、撤权或 `/new` 后需重新授权。清除本机令牌不会撤销飞书侧授权。授权结果可能进入本机对话历史。

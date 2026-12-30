@@ -1,3 +1,8 @@
+## [0.11.0]
+
+- Models can ask the sender for a choice or confirmation with an optional card. Custom commands can also interact without a model. Command access does not govern model tools.
+- Session authorization rechecks access without prompting. Update companion extensions using the session entry together.
+
 ## [0.8.0]
 
 - Bot management uses model-selected operations instead of fixed phrases. Ask in your own words for help, the current push target, access or push changes; changes still require confirmation on a card.

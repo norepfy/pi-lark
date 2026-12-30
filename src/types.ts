@@ -130,10 +130,13 @@ export function checkReply({ text, path, name }: ChatReply): string | undefined 
     return "A file name requires a path and must be at most 240 characters.";
 }
 
+export type CardInput = { title: string; details?: string; choices?: string[] };
+
 export type WorkerRequest<Origin = { senderId: string; chatId?: string }> =
   | ({ action: "manage"; operation: string; targets?: string[]; management?: IncomingMessage } & Origin)
   | ({ action: "command"; name: string; input?: string } & Origin)
-  | ({ action: "entry"; preview?: string; replyText?: string; interrupted?: boolean } & Origin)
+  | ({ action: "card"; card: CardInput } & Origin)
+  | ({ action: "entry"; replyText?: string; interrupted?: boolean } & Origin)
   | ({ action: "workspace" } & WorkspaceCommand & Origin)
   | { action: "push"; text: string }
   | ({ action: "reply" } & ChatReply & Partial<Origin>);
