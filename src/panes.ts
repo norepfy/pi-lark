@@ -131,6 +131,8 @@ function piCliPath(): string {
   throw new Error("Unable to locate the pi CLI bundle");
 }
 
+type HandoffAck = { state?: ThinkingState; idle?: boolean };
+
 class PaneWorker implements ConversationWorker {
   readonly sessionFile: string;
   private socket?: Socket;
@@ -153,7 +155,7 @@ class PaneWorker implements ConversationWorker {
   // A reply grant survives release of the initiating turn, not the pane.
   private readonly replies = new Map<string, Pick<Sender, "userId" | "chatId">>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
-  private readonly deliveries = new Map<string, { resolve: (state?: ThinkingState) => void; reject: (error: Error) => void }>();
+  private readonly deliveries = new Map<string, { resolve: (ack: HandoffAck) => void; reject: (error: Error) => void }>();
   constructor(private options: HerdrWorkersOptions, private userId: string) {
     this.sessionFile = sessionPath(options, userId);
   }
@@ -267,6 +269,9 @@ class PaneWorker implements ConversationWorker {
     });
   }
 
+  async isIdle(): Promise<boolean> {
+    return (await this.deliver({ type: "idle" })).idle === true;
+  }
   async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void> {
     signal?.throwIfAborted();
     this.onEvent = onEvent;
@@ -284,12 +289,12 @@ class PaneWorker implements ConversationWorker {
     return this.deliver({ type: "abort" }).then(() => {});
   }
   async thinking(change?: ThinkingChange): Promise<ThinkingState> {
-    const state = await this.deliver({ type: "thinking", change });
+    const { state } = await this.deliver({ type: "thinking", change });
     if (!state || !Array.isArray(state.levels) || typeof state.level !== "string") throw new Error("No thinking state from Pi");
     return state;
   }
-  private async deliver(payload: { type: "prompt" | "abort" | "thinking"; text?: string; sender?: Sender;
-    change?: ThinkingChange }): Promise<ThinkingState | undefined> {
+  private async deliver(payload: { type: "prompt" | "abort" | "thinking" | "idle"; text?: string; sender?: Sender;
+    change?: ThinkingChange }): Promise<HandoffAck> {
     if (!this.isConnected()) throw new Error("Pi worker is not connected");
     const { sender } = payload;
     const id = randomBytes(12).toString("hex");
@@ -299,7 +304,7 @@ class PaneWorker implements ConversationWorker {
     }
     let timer: NodeJS.Timeout | undefined;
     try {
-      return await new Promise<ThinkingState | undefined>((resolve, reject) => {
+      return await new Promise<HandoffAck>((resolve, reject) => {
         this.deliveries.set(id, { resolve, reject });
         timer = setTimeout(() => reject(new Error("Pi worker handoff timed out; delivery is uncertain, not retried")), 10_000);
         const origin = sender && { userId: sender.userId, chatId: sender.chatId, chatType: sender.chatType,
@@ -333,7 +338,7 @@ class PaneWorker implements ConversationWorker {
     if (message.type === "request") { void this.respond(message); return; }
     if (message.type === "accepted" || message.type === "rejected") {
       const pending = this.deliveries.get(message.id);
-      if (message.type === "accepted") pending?.resolve(message.state);
+      if (message.type === "accepted") pending?.resolve(message);
       else pending?.reject(new Error("Pi worker could not hand off the message; not retried"));
       return;
     }

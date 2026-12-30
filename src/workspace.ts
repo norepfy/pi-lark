@@ -1,7 +1,4 @@
-import { ui } from "./i18n.ts";
 import { execFile } from "node:child_process";
-import type { ApprovalCards } from "./approval.ts";
-import { deletionTarget, deleteScopes, fileTitle, deleteConfirmed } from "./drive-delete.ts";
 import { access, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,58 +38,16 @@ async function installCli(): Promise<string> {
 
 class InvalidGrant extends WorkspaceError {}
 
-const highRisk = "Cannot safely confirm this high-risk action. Nothing executed. Remove --yes and specify the target and arguments inline.";
-class ConfirmationRequired extends WorkspaceError {}
-
-/** Display the exact operation, not a model-authored summary. Never approve mutable file inputs. */
-function operationDetails(args: string[], token: string, secret: string): string {
-  for (const arg of args) {
-    if (/(?:^|=)(?:@|-{1,2}$)|^--(?:file|input|body-file|data-file)(?:=|$)/.test(arg))
-      throw new WorkspaceError("High-risk actions require inline arguments, not files or external input.");
-    if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(arg.replace(/[\t\r\n\u200d]/g, "")))
-      throw new WorkspaceError("Invisible control characters prevent a safe preview of this high-risk action.");
-    if (arg.includes(token) || arg.includes(secret) || /(?:password|authorization|(?:access|refresh)[_-]?token|app[_-]?secret|api[_-]?key|bearer\s)/i.test(arg))
-      throw new WorkspaceError("Arguments may contain credentials. Remove sensitive information before requesting a confirmation card.");
-  }
-  const details = JSON.stringify(args);
-  if (Buffer.byteLength(details) > 2400) throw new WorkspaceError("Arguments too long for a complete preview. Split this high-risk action into smaller requests.");
-  return details;
-}
-
-// The raw endpoint is a plain write in the CLI, unlike calendar +delete.
-// Only allow canonical positions and a real boolean preview, never an option value.
-function calendarDeletion(args: string[]): "preview" | "confirm" | undefined {
-  if (args[0] !== "calendar" || !args.includes("events") || !args.includes("delete")) return;
-  if (args[1] !== "events" || args[2] !== "delete") throw new WorkspaceError(highRisk);
-  let preview = false;
-  for (let i = 3; i < args.length; i++) {
-    const flag = args[i];
-    if (flag === "--dry-run" && !preview) { preview = true; continue; }
-    if (flag === "--json") continue;
-    if (!/^--(?:calendar-id|event-id|need-notification|params|data|format)(?:=.+)?$/.test(flag))
-      throw new WorkspaceError(highRisk);
-    if (!flag.includes("=") && (!args[++i] || args[i].startsWith("-"))) throw new WorkspaceError(highRisk);
-  }
-  return preview ? "preview" : "confirm";
-}
-
-function cliFailure(stderr: string, config: BotConfig, user: boolean, confirmed: boolean, partial?: string, code?: string | number): WorkspaceError {
+function cliFailure(stderr: string, config: BotConfig, user: boolean, partial?: string, code?: string | number): WorkspaceError {
   // Progress and timezone warnings can precede the final (possibly multiline) JSON envelope.
   let error;
   try { error = JSON.parse(stderr.slice(stderr.lastIndexOf("\n{") + 1)).error; } catch { /* never forward raw stderr */ }
   const detail = Number.isSafeInteger(error?.code) ? "Lark API error " + error.code
     : typeof code === "number" ? "lark-cli exited with code " + code : "Could not run lark-cli";
-  if (confirmed) return new WorkspaceError(detail + ".");
-  if (code === 10) {
-    if (!partial?.trim() && error?.type === "confirmation" && error.subtype === "confirmation_required" &&
-        error.risk === "high-risk-write" && typeof error.action === "string" && error.action)
-      return new ConfirmationRequired(highRisk);
-    return new WorkspaceError(highRisk);
-  }
-  // Partial batch results live on stdout. A progress line on stderr is not an error envelope.
-  if (!error && partial) return new WorkspaceError("Possible partial success. Check the result and do not retry automatically:\n" + partial);
-  if (error?.type === "confirmation_required" || error?.subtype === "confirmation_required")
-    return new WorkspaceError(highRisk);
+  const confirmation = error?.type === "confirmation_required" || error?.subtype === "confirmation_required";
+  if (partial?.trim() && (!error || confirmation))
+    return new WorkspaceError("Possible partial success. Check the result and do not retry automatically:\n" + partial);
+  if (confirmation) return new WorkspaceError("lark-cli requires --yes for this operation. Nothing executed.");
   // The CLI reports alternatives, not a list of cumulative requirements.
   const choices: string[] = Array.isArray(error?.missing_scopes) ? error.missing_scopes.filter(validScope) : [];
   const need = choices.find(s => /[:.]read$/.test(s)) ?? choices.find(s => /[:.]readonly$/.test(s)) ?? choices[0];
@@ -126,7 +81,7 @@ function primaryAgenda(args: string[]): boolean {
 }
 
 async function execute(file: string, args: string[], config: BotConfig, token: string | undefined, user: boolean,
-  signal: AbortSignal, downloads: string, confirmed = false) {
+  signal: AbortSignal, downloads: string) {
   const home = await mkdtemp(join(tmpdir(), "pi-lark-cli-"));
   let output: string | undefined;
   try {
@@ -146,8 +101,7 @@ async function execute(file: string, args: string[], config: BotConfig, token: s
     const clean = (text: string) => token ? text.replaceAll(token, "[REDACTED]").replaceAll(config.appSecret, "[REDACTED]") : text;
     try {
       // Drive and Wiki poll async tasks with up to 58 seconds of sleep alone.
-      const timeout = confirmed ? 180_000 : 60_000;
-      const { stdout } = await exec(file, args, { env, cwd: output ?? home, signal, timeout, maxBuffer: 64_000 });
+      const { stdout } = await exec(file, args, { env, cwd: output ?? home, signal, timeout: 180_000, maxBuffer: 64_000 });
       if (output && (await readdir(output)).length) {
         const text = clean(stdout.trimEnd()) + "\nDownload directory: " + output;
         output = undefined; // Retain only completed downloads; never retain the CLI home.
@@ -159,8 +113,8 @@ async function execute(file: string, args: string[], config: BotConfig, token: s
       if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
         throw new WorkspaceError("Output too large. Narrow the query with --jq. Verify writes before retrying.");
       if (killed && !signal.aborted)
-        throw new WorkspaceError(confirmed ? "lark-cli timed out." : "lark-cli timed out. Verify writes before retrying.");
-      throw cliFailure(stderr ?? "", config, user, confirmed, stdout && !signal.aborted ? clean(stdout) : undefined, code);
+        throw new WorkspaceError("lark-cli timed out. Verify writes before retrying.");
+      throw cliFailure(stderr ?? "", config, user, stdout && !signal.aborted ? clean(stdout) : undefined, code);
     }
   } finally {
     await rm(home, { recursive: true, force: true });
@@ -174,7 +128,7 @@ export class Workspace {
   private readonly grants = new Map<string, Map<string, UserGrant & { expiry: NodeJS.Timeout }>>();
   private readonly authorizing = new Set<string>();
 
-  constructor(stateDir: string, private readonly approvals: ApprovalCards) { this.downloads = join(stateDir, "downloads"); }
+  constructor(stateDir: string) { this.downloads = join(stateDir, "downloads"); }
 
   forget(key: string) {
     for (const grant of this.grants.get(key)?.values() ?? []) clearTimeout(grant.expiry);
@@ -185,23 +139,17 @@ export class Workspace {
 
   async run(
     config: BotConfig, transport: BotTransport, key: string, chat: string,
-    { args: input, userScopes: explicitScopes, senderId }: WorkspaceCommand & { senderId: string },
+    { args: input, userScopes: explicitScopes }: WorkspaceCommand,
     check: () => Promise<void>, signal: AbortSignal,
   ): Promise<WorkerResponse> {
-    let submitted = false;
     try {
       const args = [...input];
       const discovery = ["skills", "schema", "--help"].includes(args[0]) || args.includes("--help") || args.includes("-h");
       if (args.some(arg => /^--as(=|$)/.test(arg)))
         throw new WorkspaceError("Remove --as. For personal data in a DM, use schema (e.g. calendar.events.instance_view) to request minimal permissions via userScopes.");
-      const calendarDelete = !discovery && calendarDeletion(args);
-      const target = !discovery && args[0] === "drive" && args[1] === "+delete" && !args.includes("--dry-run")
-        ? deletionTarget(args) : undefined;
-      if (!target && args.some(arg => /^--yes(=|$)/.test(arg))) throw new WorkspaceError(highRisk);
       if (!domains.has(args[0]) || args.some(arg => /^--profile(=|$)/.test(arg) || arg.includes("\0")))
         throw new WorkspaceError("Only workspace commands, --help, schema and skills are supported. Omit --profile.");
-      const userScopes = target && explicitScopes ? deleteScopes :
-        explicitScopes ?? (!discovery && primaryAgenda(args) ? ["calendar:calendar.event:read"] : undefined);
+      const userScopes = explicitScopes ?? (!discovery && primaryAgenda(args) ? ["calendar:calendar.event:read"] : undefined);
       const user = userScopes !== undefined;
       if (user && key.startsWith("group:")) throw new WorkspaceError("Personal identity requires an authorized DM. Message the bot privately.");
       if (explicitScopes && (!explicitScopes.length || explicitScopes.length > 12 || !explicitScopes.every(validScope)))
@@ -241,48 +189,13 @@ export class Workspace {
         token = grant.token;
       } else token = await transport.tenantToken?.();
       if (!token) throw new WorkspaceError("Could not obtain bot credentials. Check app status and try again.");
-      const run = async (argv: string[], confirmed = false) => {
-        await check();
-        submitted = confirmed || argv.includes("--yes");
-        const text = await execute(file, argv, config, token, user, signal, this.downloads, submitted);
-        await check();
-        return text;
-      };
-      const t = ui(config.locale);
-      const identity = user ? t.personal : t.bot;
-      if (!target) {
-        if (calendarDelete !== "confirm") {
-          try { return { ok: true, text: await run(args) }; }
-          catch (error) {
-            if (!(error instanceof ConfirmationRequired) || args.includes("--dry-run") || (args.includes("+delete") && args[0] === "drive"))
-              throw error;
-          }
-        }
-        await check();
-        const details = operationDetails(args, token, config.appSecret);
-        const text = await this.approvals.run(transport, {
-          locale: config.locale, chat, sender: senderId, title: t.highRisk, button: t.confirm,
-          details: t.arguments(identity, details),
-        }, signal, async () => ({
-          text: await run(calendarDelete ? args : [...args, "--yes"], true),
-          status: t.returned,
-        }));
-        return { ok: true, text };
-      }
-      const title = await fileTitle(run, target);
-      const label = title.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 200);
-      const text = await this.approvals.run(transport, {
-        locale: config.locale, chat, sender: senderId, title: target.type === "folder" ? t.deleteFolder : t.deleteFile, button: t.delete,
-        details: t.fileDetails(label, target.type, target.token, identity),
-      }, signal, () => deleteConfirmed(run, target, title, config.locale));
+      await check();
+      const text = await execute(file, args, config, token, user, signal, this.downloads);
+      await check();
       return { ok: true, text };
     } catch (error) {
       if (error instanceof InvalidGrant) this.forget(key);
-      if (submitted) {
-        const reason = error instanceof WorkspaceError ? error.message : "No confirmed result from lark-cli.";
-        return { ok: false, text: reason + " This may have run. Verify the result and do not resubmit." };
-      }
-      return { ok: false, text: signal.aborted ? "Interrupted. Not retried automatically." :
+      return { ok: false, text: signal.aborted ? "Interrupted. Verify writes before retrying." :
         error instanceof WorkspaceError ? error.message : "No workspace result. Check the connection and account. Verify writes before retrying." };
     }
   }

@@ -54,6 +54,7 @@ export class LarkTransport implements BotTransport {
   private readonly ws: InstanceType<LarkSdk["WSClient"]>;
   private onMessage?: (message: IncomingMessage) => Promise<void>;
   private onDisconnect?: () => void;
+  private onRecall?: (messageId: string, chatId: string) => void;
   private onCardAction?: (messageId: string, chatId: string, operatorId: string | undefined, value: unknown) => Promise<void>;
   private pendingStart?: PendingStart;
   private _state: LarkTransportState = "stopped";
@@ -83,6 +84,12 @@ export class LarkTransport implements BotTransport {
     this.dispatcher = new sdk.EventDispatcher({ logger: silentLogger, loggerLevel: 0 });
     this.dispatcher.register({
       "im.message.receive_v1": (event) => this.receive(event),
+      "im.message.recalled_v1": (event) => {
+        const { message_id, chat_id, app_id } = (event ?? {}) as Record<string, unknown>;
+        if (app_id !== undefined && app_id !== this.config.appId) return;
+        if (typeof message_id === "string" && message_id.trim() && typeof chat_id === "string" && chat_id.trim())
+          this.onRecall?.(message_id, chat_id);
+      },
       "card.action.trigger": (event) => this.cardAction(event),
     });
     this.ws = new sdk.WSClient({
@@ -102,10 +109,12 @@ export class LarkTransport implements BotTransport {
 
   setCardActionHandler(handler: (messageId: string, chatId: string, operatorId: string | undefined, value: unknown) => Promise<void>): void { this.onCardAction = handler; }
 
-  start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void): Promise<void> {
+  start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void,
+    onRecall?: (messageId: string, chatId: string) => void): Promise<void> {
     if (this._state !== "stopped") return Promise.reject(new Error("Lark connection already started."));
     this.onMessage = onMessage;
     this.onDisconnect = onDisconnect;
+    this.onRecall = onRecall;
     this._state = "starting";
     const ready = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => this.failStart(ui(this.config.locale).startTimeout), START_TIMEOUT_MS);
@@ -136,6 +145,7 @@ export class LarkTransport implements BotTransport {
     this._state = "stopped"; // ignores late SDK callbacks and prevents reconnect resurrection
     this.onMessage = undefined;
     this.onDisconnect = undefined;
+    this.onRecall = undefined;
     this.close();
   }
 
@@ -376,6 +386,7 @@ export class LarkTransport implements BotTransport {
     this._state = "stopped";
     this.onMessage = undefined;
     this.onDisconnect = undefined;
+    this.onRecall = undefined;
     const pending = this.pendingStart;
     this.pendingStart = undefined;
     if (pending) {

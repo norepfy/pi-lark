@@ -1,74 +1,68 @@
 import { ui, type Locale } from "./i18n.ts";
 import { randomUUID } from "node:crypto";
 import { WorkspaceError } from "./oauth.ts";
-import { DeliveryError, type BotTransport } from "./types.ts";
+import { DeliveryError, type BotTransport, type CardInput } from "./types.ts";
 
 const lifetime = 120_000;
 type Decision = number | "confirm" | "cancel" | "expired" | "aborted";
-export class ApprovalUnavailable extends WorkspaceError {}
-export class ApprovalStopped extends WorkspaceError {
+export class CardUnavailable extends WorkspaceError {}
+export class CardStopped extends WorkspaceError {
   readonly reason: "cancelled" | "expired" | "interrupted";
-  constructor(reason: ApprovalStopped["reason"]) {
+  constructor(reason: CardStopped["reason"]) {
     super(ui("en")[reason]);
     this.reason = reason;
   }
 }
-interface Approval {
-  locale?: Locale;
-  chat: string;
-  sender: string;
-  title: string;
-  details: string;
-  button: string;
-  choices?: readonly string[];
-}
+type Question = CardInput & { locale?: Locale; chat: string; sender: string };
 
-function card(request: Approval, status: string, id?: string): object {
+function card(request: Question, status: string, id?: string): object {
+  const t = ui(request.locale);
+  const details = [request.details, ...(request.choices ?? []).map((label, i) => (i + 1) + ". " + label)].filter(Boolean).join("\n");
   const plain = (content: string) => ({ tag: "plain_text", content });
   const button = (text: string, action: "confirm" | "cancel" | number) => ({
     tag: "button", text: plain(text), type: action === "confirm" ? "danger" : "default",
-    behaviors: [{ type: "callback", value: { approval: id, action } }],
+    behaviors: [{ type: "callback", value: { question: id, action } }],
   });
   return {
     schema: "2.0", config: { update_multi: true, enable_forward: false },
     header: { title: plain(request.title), template: id ? "red" : "grey" },
     body: { elements: [
-      ...(request.details ? [{ tag: "div", text: plain(request.details) }] : []),
+      ...(details ? [{ tag: "div", text: plain(details) }] : []),
       { tag: "div", text: plain(status) },
-      ...(id ? [...(request.choices?.map((_, i) => button(String(i + 1), i)) ?? [button(request.button, "confirm")]),
-        button(ui(request.locale).cancel, "cancel")] : []),
+      ...(id ? [...(request.choices?.map((_, i) => button(String(i + 1), i)) ?? [button(t.confirm, "confirm")]),
+        button(t.cancel, "cancel")] : []),
     ] },
   };
 }
 
-/** Only the suspended controller call holds the operation. Callbacks carry no command or credentials. */
-export class ApprovalCards {
+/** A callback answers one question. It carries no command or credentials. */
+export class InteractionCards {
   private readonly pending = new Map<string, {
     chat: string; sender: string; message: string; count?: number; decide: (decision: Decision) => void;
   }>();
 
   handle(message: string, chat: string, sender: string | undefined, value: unknown): boolean {
-    if (!value || typeof value !== "object" || !("approval" in value)) return false;
-    const { approval, action } = value as Record<string, unknown>;
-    const item = typeof approval === "string" && this.pending.get(approval);
+    if (!value || typeof value !== "object" || !("question" in value)) return false;
+    const { question, action } = value as Record<string, unknown>;
+    const item = typeof question === "string" && this.pending.get(question);
     if (item && item.message === message && item.chat === chat && item.sender === sender &&
         (action === "cancel" || (item.count === undefined ? action === "confirm" :
           typeof action === "number" && Number.isInteger(action) && action >= 0 && action < item.count))) item.decide(action as Decision);
     return true;
   }
 
-  async run(transport: BotTransport, request: Approval, signal: AbortSignal,
-    execute: (index: number) => Promise<{ text: string; status: string }>): Promise<string> {
-    if (!transport.sendCard) throw new ApprovalUnavailable("Confirmation cards are unavailable in this chat. No action taken.");
+  async ask(transport: BotTransport, request: Question, signal: AbortSignal, check: () => Promise<void>): Promise<number> {
+    await check();
+    if (!transport.sendCard) throw new CardUnavailable("Interactive cards are unavailable in this chat. No action taken.");
     signal.throwIfAborted();
     const t = ui(request.locale);
     const id = randomUUID();
     const message = await transport.sendCard(request.chat, card(request, request.choices ? t.chooseOne : t.onlySender, id))
       .catch(error => {
         const reason = error instanceof DeliveryError ? error.message + " " : "";
-        throw new ApprovalUnavailable("Could not send the confirmation card. " + reason + "No action taken.");
+        throw new CardUnavailable("Could not send the card. " + reason + "No action taken.");
       });
-    if (!message) throw new ApprovalUnavailable("No confirmation card ID received. No action taken.");
+    if (!message) throw new CardUnavailable("No card ID received. No action taken.");
     let status = t.interrupted;
     try {
       const deadline = Date.now() + lifetime;
@@ -88,15 +82,13 @@ export class ApprovalCards {
       if (decision !== "confirm" && typeof decision !== "number") {
         const key = decision === "cancel" ? "cancelled" : decision === "expired" ? "expired" : "interrupted";
         status = t[key];
-        throw new ApprovalStopped(key);
+        throw new CardStopped(key);
       }
       signal.throwIfAborted();
-      status = t.unknown;
-      const result = await execute(typeof decision === "number" ? decision : -1);
-      status = result.status;
-      return result.text;
+      await check();
+      status = request.choices ? t.selected : t.confirmedAction;
+      return typeof decision === "number" ? decision : -1;
     } finally {
-      // A failed UI update cannot undo the action or make a consumed approval valid again.
       void transport.updateCard?.(message, card(request, status)).catch(() => {});
     }
   }

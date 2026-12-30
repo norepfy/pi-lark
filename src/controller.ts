@@ -2,7 +2,7 @@ import { ui, type Locale } from "./i18n.ts";
 import type { EventBus } from "@earendil-works/pi-coding-agent";
 import { runFlow } from "./flow.ts";
 import { runCommand } from "./command-runner.ts";
-import { ApprovalCards } from "./approval.ts";
+import { InteractionCards } from "./cards.ts";
 import { Workspace } from "./workspace.ts";
 import { WorkspaceError } from "./oauth.ts";
 import { watch, type FSWatcher } from "node:fs";
@@ -235,7 +235,25 @@ function remember(ids: Set<string>, id: string): void {
   if (ids.size > HISTORY_LIMIT) ids.delete(ids.values().next().value!);
 }
 
-interface HandoffQueue { tail: Promise<void>; count: number; stops: number }
+function recallKey(id: string, chatId: string): string {
+  return JSON.stringify([chatId, id]);
+}
+
+interface HandoffJob {
+  command: boolean;
+  token?: string;
+  run(): Promise<void>;
+  cancel(): void;
+}
+interface HandoffQueue {
+  jobs: HandoffJob[];
+  tail?: Promise<void>;
+  stops: number;
+}
+
+function full(queue: HandoffQueue, command: boolean): boolean {
+  return queue.jobs.filter(job => job.command === command).length >= 20;
+}
 interface Channel {
   worker: ConversationWorker;
   output: ChatOutput;
@@ -304,9 +322,13 @@ export class BotController {
   private undelivered?: IncomingMessage[];
   private users = new Map<string, HandoffQueue>();
   // One active handoff or configured command per conversation; /stop and shutdown share its cancellation.
-  private readonly running = new Map<string, { controller: AbortController; command?: string; onConfig?: (config: BotConfig) => void }>();
+  private readonly running = new Map<string, { controller: AbortController; waiting?: boolean; command?: string; onConfig?: (config: BotConfig) => void }>();
   // A flood of denied messages must not evict the IDs of executed tasks.
   private readonly seen = new Set<string>();
+  // Recalls can arrive before receipt or during admission. Once queued, pin
+  // cancellation to the exact input independently of bounded event history.
+  private readonly recalled = new Set<string>();
+  private readonly pending = new Map<string, () => void>();
   // Admission order is global across chats. Worker requests carry only a delivery
   // ID; the original message and its live session grant stay in this process.
   private nextOrder = 0;
@@ -316,7 +338,7 @@ export class BotController {
   private admission: Promise<void> = Promise.resolve();
   private pendingBatch?: IncomingMessage[];
   private readonly workspace: Workspace;
-  private readonly approvals = new ApprovalCards();
+  private readonly cards = new InteractionCards();
   private readonly senderCalls = new Map<AbortController, SenderCall>();
   private readonly channels = new Map<string, Channel>();
   private get pushTarget(): PushTarget | undefined {
@@ -332,14 +354,14 @@ export class BotController {
   private openStartupGate?: () => void;
   constructor(private options: ControllerOptions) {
     this.onError = options.onError ?? (() => {});
-    this.workspace = new Workspace(options.stateDir, this.approvals);
+    this.workspace = new Workspace(options.stateDir);
   }
   get locale() { return this.options.config.locale; }
   private get t() { return ui(this.locale); }
   get status() { return { active: this.active, connection: this.options.transport.state ?? (this.active ? "connected" : "stopped"), users: this.users.size,
     allowlisted: this.options.config.allowlist.length, sessions: this.options.workers.list?.() ?? [],
     pushTarget: this.pushTarget ? { chatId: this.pushTarget.chatId, chatType: this.pushTarget.chatType } : undefined,
-    queued: [...this.users.values()].reduce((n, u) => n + u.count, 0) }; } // pending handoffs, not model jobs
+    queued: [...this.users.values()].reduce((n, u) => n + u.jobs.length, 0) }; } // pending handoffs, not model jobs
 
   async start(): Promise<void> {
     if (this.active) return;
@@ -363,7 +385,7 @@ export class BotController {
         if (!this.active) return;
         this.undelivered = [];
         void this.stop().catch(this.onError);
-      });
+      }, (id, chatId) => this.recall(id, chatId));
       if (!this.active || this.stopping) {
         // A non-cancellable transport may have completed its handshake after stop.
         await this.options.transport.stop();
@@ -493,6 +515,14 @@ export class BotController {
     this.options.onStatus?.();
   }
 
+  /** Never serialize a recall behind the work it can still prevent. */
+  recall(id: string, chatId: string): void {
+    if (!this.active) return;
+    const key = recallKey(id, chatId);
+    remember(this.recalled, key);
+    this.pending.get(key)?.();
+  }
+
   /** Return promptly to acknowledge WebSocket delivery; authorize and hand off asynchronously. */
   receive(message: IncomingMessage): Promise<void> {
     if (!this.active) return Promise.resolve();
@@ -536,6 +566,7 @@ export class BotController {
         return;
       }
       if (dirty) await flushRejected();
+      const token = recallKey(message.id, message.chatId);
       try {
         await writePrivateJson(join(this.options.stateDir, "seen.json"), {
           appId: this.options.config.appId, ids: [...this.seen, message.id].slice(-HISTORY_LIMIT),
@@ -543,18 +574,23 @@ export class BotController {
       } catch (error) {
         this.onError(error);
         // No work has run yet, so leave the ID available for a retry.
-        this.controlReply(message, this.t.saveFailed);
+        if (!this.recalled.has(token)) this.controlReply(message, this.t.saveFailed);
         return;
       }
       remember(this.seen, message.id);
+      if (this.recalled.has(token)) return;
       if (!this.active) { this.undelivered?.push(message); return; }
       const key = conversationKey(message);
       const management = message.userId === this.options.config.adminId && hasManagementBody(message) ? message : undefined;
       if (management) this.managementSources.set(management, { order: ++this.nextOrder });
       const configuredCommand = matchConfiguredCommand(message, this.options.config);
       const stops = this.users.get(key)?.stops ?? 0;
+      const controller = new AbortController();
       const run = async () => {
+        if (controller.signal.aborted) return;
         if (this.active) await this.syncConfig();
+        if (controller.signal.aborted || this.recalled.has(token)) return;
+        if (configuredCommand) this.pending.delete(token);
         if (!this.active) { this.undelivered?.push(message); return; }
         if (!this.isAllowed(message.userId, groupId)) return;
         if (message.unsupported && !(message.unsupported === "empty_text" && message.parentMessageId)) {
@@ -582,28 +618,49 @@ export class BotController {
           } else await this.executeConfiguredCommand(message, key, current, groupId);
           return;
         }
-        await this.execute(message, stops, management);
+        await this.execute(message, stops, controller, management);
       };
       // Interrupts must bypass the FIFO and its capacity limit, but not authorization.
       if (configuredCommand && configuredCommand !== "help" && configuredCommand.item && sessionAction(configuredCommand.item) === "stop") { await run(); return; }
       let queue = this.users.get(key);
-      if (!queue) { queue = { tail: Promise.resolve(), count: 0, stops: 0 }; this.users.set(key, queue); }
-      if (queue.count >= 20 || Buffer.byteLength(message.text) > MAX_PROMPT_BYTES) {
+      if (!queue) { queue = { jobs: [], stops: 0 }; this.users.set(key, queue); }
+      if (full(queue, !!configuredCommand) || Buffer.byteLength(message.text) > MAX_PROMPT_BYTES) {
         void this.options.transport.send(message.chatId, this.t.queueFull, message.id).catch(this.onError);
         return;
       }
-      this.enqueue(queue, run);
+      this.enqueue(queue, run, !!configuredCommand, { token, controller });
     };
     for (const message of batch) await admit(message).catch(this.onError);
     if (dirty) await flushRejected();
   }
 
-  private enqueue(queue: HandoffQueue, run: () => Promise<void>): Promise<void> {
-    queue.count++;
-    const task = queue.tail.then(run);
-    queue.tail = task.catch(this.onError).finally(() => { queue.count--; this.options.onStatus?.(); });
+  private enqueue(queue: HandoffQueue, run: () => Promise<void>, command: boolean,
+    input?: { token: string; controller: AbortController }): Promise<void> {
+    const task = new Promise<void>((resolve, reject) => {
+      const release = () => {
+        const index = queue.jobs.indexOf(job);
+        if (index < 0) return;
+        queue.jobs.splice(index, 1);
+        if (input) this.pending.delete(input.token);
+        this.options.onStatus?.();
+      };
+      const job: HandoffJob = {
+        command, token: input?.token,
+        run: () => run().finally(release).then(resolve, reject),
+        cancel: () => { input?.controller.abort(); release(); resolve(); },
+      };
+      queue.jobs.push(job);
+      if (input) this.pending.set(input.token, job.cancel);
+    });
+    task.catch(this.onError);
+    queue.tail ??= this.processQueue(queue);
     this.options.onStatus?.();
     return task;
+  }
+
+  private async processQueue(queue: HandoffQueue): Promise<void> {
+    while (queue.jobs.length) await queue.jobs[0]!.run();
+    queue.tail = undefined;
   }
 
   private isAllowed(userId: string, groupId?: string, config = this.options.config): boolean {
@@ -707,7 +764,8 @@ export class BotController {
   private async interrupt(key: string): Promise<string> {
     this.disableReplies(key, true);
     const current = this.running.get(key), worker = this.liveChannel(key)?.worker;
-    current?.controller.abort();
+    // While Pi is busy, interrupt the active turn, not the next waiting input.
+    if (!current?.waiting || !worker) current?.controller.abort();
     for (const [call, active] of this.senderCalls) if (active.key === key) call.abort();
     const command = current?.command ? this.t.cancelCommand(current.command) : "";
     if (command && !worker?.interrupt) return command;
@@ -762,6 +820,13 @@ export class BotController {
     if (action === "new") {
       if (value.arg || hasContext(message)) { this.controlReply(message, this.t.newUsage(label)); return; }
       if (!workers.reset) throw new Error("This Pi session does not support resetting history.");
+      // Only a validated reset retires earlier prompts. Keep later arrivals,
+      // including those admitted while the previous command was running.
+      const token = recallKey(message.id, message.chatId);
+      for (const job of [...this.users.get(key)!.jobs]) {
+        if (job.token === token) break;
+        if (!job.command) job.cancel();
+      }
       await this.changeSession(key, message.chatId, workers.reset(key));
       this.workspace.forget(key);
       let notice = this.t.newSession;
@@ -852,7 +917,7 @@ export class BotController {
   async handleCardAction(messageId: string, chatId: string, operatorId: string | undefined, value: unknown): Promise<void> {
     await this.admissionBarrier();
     if (this.active) await this.syncConfig();
-    if (!this.active || this.approvals.handle(messageId, chatId, operatorId, value)) return;
+    if (!this.active || this.cards.handle(messageId, chatId, operatorId, value)) return;
     const card = this.modelCards.get(chatId);
     const level = value && typeof value === "object" && "action" in value && value.action === "set_thinking" &&
       "level" in value && typeof value.level === "string" ? value.level : undefined;
@@ -866,7 +931,7 @@ export class BotController {
       this.canUseSession(card.route, card.sender, groupId) && this.canUseSession(card.route, operatorId, groupId);
     if (!valid()) return;
     const queue = this.users.get(card.key);
-    if (!queue || queue.count >= 20) return;
+    if (!queue || full(queue, true)) return;
     await this.enqueue(queue, async () => {
       await this.syncConfig();
       // A /new or another selection may have completed while this click waited.
@@ -893,7 +958,7 @@ export class BotController {
         await transport.updateCard?.(messageId, modelPickerCard(this.options.availableModels ?? [], current,
           action.action === "models" ? action.provider : undefined, action.action === "models" ? action.page : 0, this.locale));
       } catch (error) { await this.commandFailed(error, card.route.name, chatId, messageId); }
-    });
+    }, true);
   }
 
   /** The worker selects an operation. The controller verifies the sender and resolves the targets. */
@@ -928,20 +993,15 @@ export class BotController {
       this.senderCalls.set(call, access);
       try {
         if (request.action === "workspace") return await this.workspace.run(config, transport, key, chat, request, check, active);
-        await check();
         if (request.action === "card") {
-          const { title, details, choices } = request.card;
-          const body = [details, ...(choices ?? []).map((label, i) => (i + 1) + ". " + label)].filter(Boolean).join("\n");
-          const text = await this.approvals.run(transport, {
-            chat, sender: request.senderId, locale: config.locale, title, details: body, choices, button: t.confirm,
-          }, active, async index => {
-            await check();
-            return choices ? { text: "Selected " + (index + 1) + ": " + choices[index], status: t.selected }
-              : { text: "Sender confirmed the displayed question.", status: t.confirmedAction };
-          });
-          await check();
+          const index = await this.cards.ask(transport, {
+            ...request.card, chat, sender: request.senderId, locale: config.locale,
+          }, active, check);
+          const text = request.card.choices ? "Selected " + (index + 1) + ": " + request.card.choices[index]
+            : "Sender confirmed the displayed question.";
           return { ok: true, text };
         }
+        await check();
         if (request.action === "command") {
           const message: IncomingMessage = { id: "", text: "", chatId: chat, userId: request.senderId,
             chatType: group ? "group" : "p2p" };
@@ -955,7 +1015,7 @@ export class BotController {
           access.accountChanged = cfg => accountFor(cfg) !== account;
           let committed = false;
           const { ok, text, chatText } = await runFlow(this.options.events, request.name, account, transport, message,
-            this.approvals, config.locale, active, check, () => { committed = true; }, () => this.commandModel(key), request);
+            this.cards, config.locale, active, check, () => { committed = true; }, () => this.commandModel(key), request);
           if (!committed) await check();
           else {
             const checkReceipt = async () => {
@@ -1187,7 +1247,7 @@ export class BotController {
       let reply: string;
       if ("action" in action) {
         reply = await runFlow(this.options.events, action.action, action.account, this.options.transport, message,
-          this.approvals, this.locale, signal, check, () => { confirmed = true; }, () => this.commandModel(key));
+          this.cards, this.locale, signal, check, () => { confirmed = true; }, () => this.commandModel(key));
       } else {
         const result = await runCommand(action, {
           cwd: this.options.projectDir ?? dirname(dirname(this.options.stateDir)),
@@ -1212,12 +1272,13 @@ export class BotController {
     finally { this.running.delete(key); }
   }
 
-  private async execute(original: IncomingMessage, stops: number, management?: IncomingMessage): Promise<void> {
+  private async execute(original: IncomingMessage, stops: number, controller: AbortController, management?: IncomingMessage): Promise<void> {
     const { transport, workers } = this.options;
     const { id, userId, chatId, chatType = "p2p" } = original;
     const groupId = chatType === "group" ? chatId : undefined;
-    const key = conversationKey(original), controller = new AbortController();
-    this.running.set(key, { controller });
+    const key = conversationKey(original);
+    const handoff = { controller, waiting: false };
+    this.running.set(key, handoff);
     const { signal } = controller;
     let message = original;
     let handoffStarted = false;
@@ -1266,8 +1327,31 @@ export class BotController {
         await transport.send(chatId, this.t.tooLong, id);
         return;
       }
-      const worker = await workers.open(key);
+      const queue = this.users.get(key)!;
+      let worker = await workers.open(key);
+      signal.throwIfAborted();
+      // Only the head prompt probes Pi. Commands may pass it only on a busy
+      // response; an idle worker takes the original FIFO order.
+      handoff.waiting = !!worker.isIdle;
+      while (worker.isIdle && !(await worker.isIdle())) {
+        signal.throwIfAborted();
+        const command = queue.jobs.find(job => job.command);
+        if (!command) {
+          await sleep(250, undefined, { signal });
+          continue;
+        }
+        this.running.delete(key);
+        await command.run();
+        this.running.set(key, handoff);
+        signal.throwIfAborted();
+        if (!this.active) { this.undelivered?.push(original); return; }
+        if (!this.isAllowed(userId, groupId)) return;
+        // A model selection may have replaced the pane.
+        worker = await workers.open(key);
+        signal.throwIfAborted();
+      }
       await this.syncConfig();
+      handoff.waiting = false;
       signal.throwIfAborted();
       if (!this.active || !this.isAllowed(userId, groupId)) return;
       let channel = this.channels.get(key);
@@ -1294,14 +1378,16 @@ export class BotController {
           if (prefix) sender.mentionPrefix = prefix;
         }
       }
+      // No await between retiring the cancellation handle and submitting to Pi.
+      this.pending.delete(recallKey(id, chatId));
       handoffStarted = true;
       await worker.run(request, (event) => {
         if (this.active) output.receive(event);
       }, signal, sender);
-      // Handoff is complete. Pi owns any model work and follow-up queue from here.
+      // Pi owns this input from here; a late recall must not interrupt it.
     } catch (error) {
-      if (!handoffStarted) this.undelivered?.push(original);
-      else this.disableReplies(key);
+      if (handoffStarted) this.disableReplies(key);
+      else if (!this.recalled.has(recallKey(id, chatId))) this.undelivered?.push(original);
       if (!signal.aborted) this.onError(error);
       if (this.active && !signal.aborted) await transport.send(chatId,
         this.t.deliveryFailed, id);

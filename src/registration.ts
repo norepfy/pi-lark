@@ -66,7 +66,7 @@ const addons = {
   scopes: {
     tenant: ["im:message:send_as_bot", "im:message.p2p_msg:readonly", "im:message.group_at_msg:readonly", "im:message:readonly", "im:message:update", "im:resource:upload", "cardkit:card:write"],
   },
-  events: { items: { tenant: ["im.message.receive_v1"] } },
+  events: { items: { tenant: ["im.message.receive_v1", "im.message.recalled_v1"] } },
   callbacks: { items: ["card.action.trigger"] },
 };
 

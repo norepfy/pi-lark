@@ -1,3 +1,8 @@
+## [0.12.0]
+
+- Recalling a queued message in Feishu or Lark prevents delivery to Pi. Other messages keep their place. For an existing bot, check that it subscribes to `im.message.recalled_v1` in the developer console.
+- Workspace actions no longer force a confirmation card. The model can still ask, and platform permissions and CLI requirements still apply.
+
 ## [0.11.0]
 
 - Models can ask the sender for a choice or confirmation with an optional card. Custom commands can also interact without a model. Command access does not govern model tools.

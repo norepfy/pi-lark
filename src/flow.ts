@@ -1,7 +1,7 @@
 import type { EventBus } from "@earendil-works/pi-coding-agent";
-import { ApprovalStopped, ApprovalUnavailable, type ApprovalCards } from "./approval.ts";
+import { CardStopped, CardUnavailable, type InteractionCards } from "./cards.ts";
 import { ui, type Locale } from "./i18n.ts";
-import type { BotTransport, IncomingMessage, ModelSpec, WorkerResponse } from "./types.ts";
+import type { BotTransport, CardInput, IncomingMessage, ModelSpec, WorkerResponse } from "./types.ts";
 
 /** pi:command:v1. Only locally installed extensions may offer handlers. */
 interface Interaction {
@@ -18,7 +18,7 @@ interface Interaction {
 type Handler = (interaction: Interaction) => Promise<string>;
 
 type FlowArgs = [events: EventBus | undefined, name: string, account: string | undefined,
-  transport: BotTransport, message: IncomingMessage, approvals: ApprovalCards,
+  transport: BotTransport, message: IncomingMessage, cards: InteractionCards,
   locale: Locale | undefined, signal: AbortSignal, check: () => Promise<void>, confirmed: () => void,
   model: Interaction["model"]];
 type Invocation = { input?: string };
@@ -26,7 +26,7 @@ type Step = "access" | "model" | "selection" | "confirmation";
 
 export function runFlow(...args: FlowArgs): Promise<string>;
 export function runFlow(...args: [...FlowArgs, Invocation]): Promise<WorkerResponse & { chatText: string }>;
-export async function runFlow(...[events, name, account, transport, message, approvals, locale, signal,
+export async function runFlow(...[events, name, account, transport, message, cards, locale, signal,
   check, confirmed, model, invocation]: [...FlowArgs, Invocation?]) {
   const t = ui(locale);
   const fail = (render: (messages: typeof t) => string) => invocation
@@ -52,25 +52,16 @@ export async function runFlow(...[events, name, account, transport, message, app
     }
   };
   const verify = () => during("access", check);
-  const prompt = (title: string, details: string, choices?: string[]) =>
-    during(choices ? "selection" : "confirmation", async () => {
-      await verify();
-      signal.throwIfAborted();
-      let selected = -1;
-      await approvals.run(transport, { chat: message.chatId, sender: message.userId, locale,
-        title, details, choices, button: t.confirm }, signal, async index => {
-        await verify();
-        selected = index;
-        return { text: "", status: choices ? t.selected : t.confirmedAction };
-      });
-      return selected;
-    });
+  const prompt = (card: CardInput) =>
+    during(card.choices ? "selection" : "confirmation", () => cards.ask(transport, {
+      ...card, chat: message.chatId, sender: message.userId, locale,
+    }, signal, verify));
   try {
     const text = await provider.handler({
       account, signal, check: verify, locale, input: invocation?.input, model: () => during("model", model),
       committed: () => { progress = "committed"; confirmed(); },
-      select: (title, choices) => prompt(title, choices.map((label, i) => (i + 1) + ". " + label).join("\n"), choices),
-      confirm: async (title, details) => { await prompt(title, details); progress ??= "confirmed"; confirmed(); },
+      select: (title, choices) => prompt({ title, choices }),
+      confirm: async (title, details) => { await prompt({ title, details }); progress ??= "confirmed"; confirmed(); },
     });
     if (typeof text !== "string") throw new TypeError();
     return invocation ? { ok: true, text, chatText: text } : text;
@@ -81,9 +72,9 @@ export async function runFlow(...[events, name, account, transport, message, app
       let detail = f[step];
       let outcome = step === "provider" ? t.unknown : f.uncommitted;
       if (step === "selection" || step === "confirmation") {
-        const stopped = error instanceof ApprovalStopped ? error.reason
+        const stopped = error instanceof CardStopped ? error.reason
           : signal.aborted && error === signal.reason ? "interrupted" : undefined;
-        detail += stopped ? t[stopped] : error instanceof ApprovalUnavailable ? f.unavailable : f.failed;
+        detail += stopped ? t[stopped] : error instanceof CardUnavailable ? f.unavailable : f.failed;
         outcome = stopped ? "" : f.noAction;
       }
       // A stopped card only settles its own step, not the outcome of earlier work.

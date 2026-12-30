@@ -35,7 +35,7 @@ function textFrom(message: { content: unknown }, commentary?: string[]): string 
   return body;
 }
 
-/** A chat-bound bridge, not a task scheduler. Pi owns execution and follow-up queuing. */
+/** A chat-bound bridge. The controller keeps waiting inputs until Pi is idle. */
 export default function larkWorkerExtension(pi: ExtensionAPI): void {
   let t = ui(process.env.PI_LARK_LOCALE === "en" ? "en" : "zh");
   const socketPath = process.env.PI_LARK_SOCKET;
@@ -67,7 +67,8 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       const reason = signal?.aborted ? "Interrupted." : "Lark controller timed out.";
       const sending = payload.action === "reply" || payload.action === "push" || payload.action === "resume";
       const text = sending ? reason + " Delivery unknown. Check chat before retrying."
-        : payload.action === "manage" || payload.action === "command" ? reason + " No confirmed result. Verify settings before retrying." : reason;
+        : payload.action === "manage" || payload.action === "command" || payload.action === "workspace"
+          ? reason + " No confirmed result. Verify the outcome before retrying." : reason;
       requests.get(id)?.({ ok: false, text });
       requests.delete(id);
     };
@@ -132,6 +133,10 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         continue;
       }
       if (!ctx || typeof message?.id !== "string" || !message.id) { socket?.destroy(); return; }
+      if (message.type === "idle") {
+        send({ type: "accepted", id: message.id, idle: ctx.isIdle() && !ctx.hasPendingMessages() });
+        continue;
+      }
       if (message.type === "thinking") {
         try {
           // The worker owns this live Pi session. Do not change listener/global settings.
@@ -183,7 +188,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   if (socketPath) pi.registerTool({
     name: "lark",
     label: "Lark Workspace",
-    description: "Lark CLI argv; discover via --help, schema or skills read. Default bot. For personal data use minimal userScopes in DM, not --as. Primary +agenda uses personal OAuth. Omit --yes; high-risk writes await the sender’s card confirmation.",
+    description: "Lark CLI argv; discover via --help, schema or skills read. Default bot. For personal data use minimal userScopes in DM, not --as. Primary +agenda uses personal OAuth. Arguments are passed as supplied.",
     parameters: Type.Object({
       args: Type.Array(Type.String(), { minItems: 1 }),
       userScopes: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 12 })),

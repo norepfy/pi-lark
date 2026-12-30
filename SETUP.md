@@ -80,3 +80,5 @@
 ## 排查
 
 收不到消息时，检查应用发布范围、群邀请和长连接事件 `im.message.receive_v1`。模型按钮和操作确认卡片需要 `card.action.trigger`。
+
+能收消息但撤回后仍被处理？在开发者后台「事件与回调 → 事件配置」中，检查应用身份是否还订阅了[撤回消息](https://open.feishu.cn/document/server-docs/im-v1/message/events/recalled)（`im.message.recalled_v1`）。此事件需要 `im:message` 或 `im:message:readonly` 任一权限。补订或补权后，按平台提示完成审批和发布。机器人只能收到所在私聊或群聊的撤回通知；若通知到达时消息已交给 Pi 会话，撤回就来不及了。

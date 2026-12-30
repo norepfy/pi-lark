@@ -158,6 +158,8 @@ export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType"> & {
 
 export interface ConversationWorker {
   isConnected?(): boolean;
+  /** Check readiness without handing Pi a still-revocable input. */
+  isIdle?(): Promise<boolean>;
   /** Resolves on Pi handoff, not completion. The sink receives chat-wide output until replaced/closed. */
   run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void>;
   /** Abort the current Pi operation without opening a new pane. */
@@ -203,7 +205,8 @@ export interface BotTransport {
   readonly state?: string;
   tenantToken?(): Promise<string>;
   /** onDisconnect signals terminal connection loss after startup, not SDK reconnect attempts. */
-  start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void): Promise<void>;
+  start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void,
+    onRecall?: (messageId: string, chatId: string) => void): Promise<void>;
   stop(): Promise<void>;
   send(chatId: string, text: string, replyTo?: string, beforeSend?: BeforeSend): Promise<string>;
   startStream(chatId: string, text: string): Promise<ReplyStream>;
