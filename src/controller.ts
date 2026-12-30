@@ -773,9 +773,9 @@ export class BotController {
     try { await worker?.interrupt?.(); }
     catch (error) {
       this.onError(error);
-      return command + this.t.stopUnconfirmed;
+      return command ? command + "\n" + this.t.stopUnconfirmed : this.t.stopUnconfirmed;
     }
-    return command + this.t.stopRequested;
+    return command || this.t.stopRequested;
   }
 
   private async commandFailed(error: unknown, name: string, chatId: string, replyTo: string): Promise<void> {
@@ -818,24 +818,28 @@ export class BotController {
       return;
     }
     if (action === "new") {
-      if (value.arg || hasContext(message)) { this.controlReply(message, this.t.newUsage(label)); return; }
+      if (value.arg || hasContext(message)) { this.controlReply(message, this.t.usage(label)); return; }
       if (!workers.reset) throw new Error("This Pi session does not support resetting history.");
       // Only a validated reset retires earlier prompts. Keep later arrivals,
       // including those admitted while the previous command was running.
       const token = recallKey(message.id, message.chatId);
+      let cancelled = 0;
       for (const job of [...this.users.get(key)!.jobs]) {
         if (job.token === token) break;
-        if (!job.command) job.cancel();
+        if (!job.command) { job.cancel(); cancelled++; }
       }
-      await this.changeSession(key, message.chatId, workers.reset(key));
-      this.workspace.forget(key);
-      let notice = this.t.newSession;
-      if (key === this.options.config.adminId) {
-        notice += this.t.resetInfo;
-        if (this.options.config.pushTarget?.chatId === message.chatId)
-          notice += this.t.stillTarget;
+      const t = this.t;
+      const summary = cancelled ? t.cancelledQueue(cancelled) : "";
+      let resetConfirmed = false;
+      try {
+        await this.changeSession(key, message.chatId, workers.reset(key));
+        resetConfirmed = true;
+        this.workspace.forget(key);
+        await transport.send(message.chatId, t.newSession + summary, message.id);
+      } catch (error) {
+        this.onError(error);
+        this.controlReply(message, (resetConfirmed ? t.resetReplyFailed : t.resetFailed(label)) + summary);
       }
-      await transport.send(message.chatId, notice, message.id);
       return;
     }
     if (hasContext(message)) { this.controlReply(message, this.t.noAttachments(label)); return; }
