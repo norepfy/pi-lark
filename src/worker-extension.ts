@@ -4,15 +4,12 @@ import { randomBytes } from "node:crypto";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { registerPushTools } from "./push-tools.ts";
+import { registerSendTool } from "./push-tools.ts";
 import { botBadge, MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 
 const inputType = "lark";
 const MAX_FRAME_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
-type ResumeRequest = { action: "resume"; token: string; text: string; next?: string }
-  | { action: "check-return"; token: string; deliveryId?: string }
-  | { action: "interrupted" | "end-return"; token: string };
 
 function isCommentary(signature: unknown): boolean {
   if (typeof signature !== "string" || !signature.startsWith("{")) return false;
@@ -35,7 +32,7 @@ function textFrom(message: { content: unknown }, commentary?: string[]): string 
   return body;
 }
 
-/** A chat-bound bridge. The controller keeps waiting inputs until Pi is idle. */
+/** A chat-bound bridge. Pi owns steering; the controller owns inputs until handoff. */
 export default function larkWorkerExtension(pi: ExtensionAPI): void {
   let t = ui(process.env.PI_LARK_LOCALE === "en" ? "en" : "zh");
   const socketPath = process.env.PI_LARK_SOCKET;
@@ -43,21 +40,23 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   const token = process.env.PI_LARK_TOKEN;
   let socket: Socket | undefined, ctx: ExtensionContext | undefined, buffer = "";
   let stopping = false, forwardReply = false, outputOpen = false;
+  let running = false;
   let textTimer: NodeJS.Timeout | undefined, queuedText: string | undefined;
   const requests = new Map<string, (response: WorkerResponse) => void>();
   const send = (message: object): void => {
     if (socket && !socket.destroyed && !socket.writableEnded) socket.write(`${JSON.stringify(message)}\n`);
   };
   let deliveryId: string | undefined;
-  let reviewKey: object | undefined;
-  const deferred = new WeakMap<object, string>();
+  let activeChatId: string | undefined;
+  let activeUserId: string | undefined;
+  let activeChatType: "p2p" | "group" | undefined;
   let continuations = new AbortController();
   const release = () => {
-    if (deliveryId) send({ type: "release", id: deliveryId });
+    if (deliveryId) send({ type: "release", id: deliveryId,
+      background: Array.from(jobs.values()).some(job => job.deliveryId === deliveryId) });
     deliveryId = undefined;
-    reviewKey = undefined;
   };
-  const request = (payload: WorkerRequest<{ deliveryId: string }> | ResumeRequest, signal?: AbortSignal): Promise<WorkerResponse> => new Promise((resolve) => {
+  const request = (payload: WorkerRequest<{ deliveryId: string }> | { action: "consume"; deliveryId: string }, signal?: AbortSignal): Promise<WorkerResponse> => new Promise((resolve) => {
     if (stopping || !socket || socket.destroyed || socket.writableEnded) {
       resolve({ ok: false, text: "Lark controller connection unavailable." }); return;
     }
@@ -65,7 +64,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     const cancel = () => {
       send({ type: "cancel", id });
       const reason = signal?.aborted ? "Interrupted." : "Lark controller timed out.";
-      const sending = payload.action === "reply" || payload.action === "push" || payload.action === "resume";
+      const sending = payload.action === "send";
       const text = sending ? reason + " Delivery unknown. Check chat before retrying."
         : payload.action === "manage" || payload.action === "command" || payload.action === "workspace"
           ? reason + " No confirmed result. Verify the outcome before retrying." : reason;
@@ -73,8 +72,8 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       requests.delete(id);
     };
     const timeout = payload.action === "workspace" || payload.action === "command" ? 24 * 60_000
-      : payload.action === "reply" && payload.path ? 300_000
-      : payload.action === "reply" || payload.action === "resume" || payload.action === "card" ? 150_000 : REQUEST_TIMEOUT_MS;
+      : payload.action === "send" && payload.path ? 300_000
+      : payload.action === "send" || payload.action === "card" ? 150_000 : REQUEST_TIMEOUT_MS;
     const timer = setTimeout(cancel, timeout);
     requests.set(id, (response) => {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
@@ -82,6 +81,48 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     signal?.addEventListener("abort", cancel, { once: true });
     send({ type: "request", id, ...payload });
   });
+  // Track the originating bound Lark delivery ID for background tasks so a
+  // revoked or reset source cannot fall through to an unrestricted send.
+  // Explicit outbound sends never require job registration or one-shot tokens.
+  type Job = { launch: string; deliveryId: string; pending?: () => boolean };
+  type Offer = { id: string; job: Job; recurring: boolean };
+  const jobs = new Map<string, Job>();
+  const offers = new WeakMap<object, Offer>();
+  let activeSource: string | undefined;
+  function retire() {
+    activeSource = undefined;
+    for (const [id, job] of jobs)
+      if (job.pending && !job.pending()) jobs.delete(id);
+  }
+  pi.events.on?.("pi:background-launch", raw => {
+    const offer = raw as { ctx: ExtensionContext; register?(id: string, launch: string, pending?: () => boolean): void };
+    const original = deliveryId;
+    if (!ctx || offer?.ctx?.sessionManager !== ctx.sessionManager || !original || !forwardReply) return;
+    offer.register = (id, launch, pending) => {
+      if (!forwardReply || deliveryId !== original || !id || !launch || jobs.has(id) || jobs.size >= 256) return;
+      jobs.set(id, { deliveryId: original, launch, pending });
+    };
+  });
+  pi.events.on?.("pi:background-batch", raw => {
+    const data = raw as { ctx: ExtensionContext; ids: string[]; isolate: Set<string> };
+    if (ctx && data?.ctx?.sessionManager === ctx.sessionManager)
+      for (const id of data.ids) if (jobs.has(id)) data.isolate.add(id);
+  });
+  pi.events.on?.("pi:background-events", raw => {
+    const data = raw as { ctx: ExtensionContext; details: object; ids: string[]; launch?: string; tick?: number };
+    if (!ctx || data?.ctx?.sessionManager !== ctx.sessionManager || data.ids?.length !== 1 || !data.details) return;
+    const id = data.ids[0], job = jobs.get(id);
+    if (job && job.launch === data.launch) offers.set(data.details, { id, job, recurring: data.tick !== undefined });
+  });
+  function enterJob(details: object) {
+    const offer = offers.get(details);
+    offers.delete(details);
+    // An accepted one-shot can leave the queue before Pi consumes its message.
+    if (!offer) return;
+    if (!offer.recurring && jobs.get(offer.id) === offer.job) jobs.delete(offer.id);
+    activeSource = offer.job.deliveryId;
+  }
+
   const cleanup = (): void => {
     stopping = true; continuations.abort(); clearTimeout(textTimer); queuedText = undefined;
     for (const resolve of requests.values()) resolve({ ok: false, text: "Lark session closing." });
@@ -114,6 +155,15 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       send(event);
     }
   };
+  // Pi has no selective undo for a queued steer. Keep one input revocable
+  // until the tools finish; later inputs stay in the controller's queue.
+  let staged: (() => Promise<void>) | undefined;
+  async function steer() {
+    if (!staged) return;
+    try { await staged(); }
+    finally { staged = undefined; }
+  }
+  pi.on("turn_end", event => event.message.role === "assistant" && event.message.stopReason === "aborted" ? undefined : steer());
   const receive = (chunk: string): void => {
     if (stopping) return;
     buffer += chunk;
@@ -133,8 +183,9 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         continue;
       }
       if (!ctx || typeof message?.id !== "string" || !message.id) { socket?.destroy(); return; }
-      if (message.type === "idle") {
-        send({ type: "accepted", id: message.id, idle: ctx.isIdle() && !ctx.hasPendingMessages() });
+      if (message.type === "readyForInput") {
+        // Manual compaction and branch summaries are busy but cannot accept steering.
+        send({ type: "accepted", id: message.id, ready: !staged && (running || ctx.isIdle()) && !ctx.hasPendingMessages() });
         continue;
       }
       if (message.type === "thinking") {
@@ -156,7 +207,8 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         continue;
       }
       if (message.type === "abort") {
-        // This is Pi's abort, not cancellation of a Lark-owned job/queue.
+        // Native Esc: abort the current turn without cancelling pending jobs or timers.
+        retire();
         continuations.abort();
         continuations = new AbortController();
         release();
@@ -175,74 +227,72 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         const content = sender
           ? `${t.from} \`${sender.userId}\` · ${sender.chatType === "group" ? t.sourceGroup : t.sourceDM} \`${sender.chatId}\`${mentions}\n\n${message.text}`
           : message.text;
-        pi.sendMessage({ customType: inputType, content, display: true,
-          details: { history: { kind: "request" }, ...(sender && { deliveryId: message.id }) },
-        }, { triggerTurn: true, deliverAs: "followUp" });
-        // Only confirms handoff to Pi, never model completion. Do not retry an
-        // uncertain delivery: Pi may have already queued or executed it.
+        const submit = () => pi.sendMessage({ customType: inputType, content, display: true,
+          details: { history: { kind: "request" }, ...(sender && { deliveryId: message.id, chatId: sender.chatId, userId: sender.userId, chatType: sender.chatType }) },
+        }, { triggerTurn: true, deliverAs: "steer" });
+        if (running && sender) {
+          if (staged) throw Error("Input already pending");
+          staged = async () => {
+            const result = await request({ action: "consume", deliveryId: message.id });
+            if (!result.ok) { send({ type: "release", id: message.id }); return; }
+            submit();
+          };
+        } else submit();
         send({ type: "accepted", id: message.id });
       } catch { send({ type: "rejected", id: message.id }); }
     }
   };
 
+  async function inbound(action: WorkerRequest<{}>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!forwardReply || !deliveryId) throw Error("A current Lark message is required.");
+    const response = await request({ ...action, deliveryId }, signal);
+    if (!response.ok) throw Error(response.text);
+    return { content: [{ type: "text" as const, text: response.text }], details: {} };
+  }
+
   if (socketPath) pi.registerTool({
     name: "lark",
     label: "Lark Workspace",
-    description: "Lark CLI argv; discover via --help, schema or skills read. Default bot. For personal data use minimal userScopes in DM, not --as. Primary +agenda uses personal OAuth. Arguments are passed as supplied.",
+    description: "Lark CLI argv (--help, schema, skills read). Bot by default. Personal data including primary +agenda: DM with minimal OAuth userScopes, not --as.",
     parameters: Type.Object({
       args: Type.Array(Type.String(), { minItems: 1 }),
       userScopes: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 12 })),
     }),
-    execute: async (_id, { args, userScopes }, signal) => {
-      signal?.throwIfAborted();
-      if (!forwardReply || !deliveryId) throw new Error("Workspace tools require a current Lark message.");
-      const response = await request({ action: "workspace", deliveryId, args, userScopes }, signal);
-      if (!response.ok) throw new Error(response.text);
-      return { content: [{ type: "text", text: response.text }], details: {} };
-    },
+    execute: (_id, { args, userScopes }, signal) => inbound({ action: "workspace", args, userScopes }, signal),
   });
   if (socketPath) pi.registerTool({
     name: "lark_card", label: "Lark card",
-    description: "Ask the current sender for confirmation (title, optional details) or one choice (add choices). Returns the reply without performing any other action.",
+    description: "Ask the current sender to confirm or pick one of choices. Returns their reply only.",
     parameters: Type.Object({
       title: Type.String({ minLength: 1, maxLength: 160 }),
       details: Type.Optional(Type.String({ minLength: 1, maxLength: 3000 })),
       choices: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 160 }), { minItems: 1, maxItems: 20 })),
     }, { additionalProperties: false }),
-    async execute(_id, args, signal) {
-      signal?.throwIfAborted();
-      if (!forwardReply || !deliveryId) throw Error("A current Lark message is required.");
-      const response = await request({ action: "card", deliveryId, card: args }, signal);
-      if (!response.ok) throw Error(response.text);
-      return { content: [{ type: "text", text: response.text }], details: {} };
-    },
+    execute: (_id, card, signal) => inbound({ action: "card", card }, signal),
   });
   if (socketPath) pi.registerTool({
     name: "lark_manage",
     label: "Lark Bot Settings",
-    description: "Admin only. Read project push settings (target-status) or management help (help). Change settings only on a direct, unambiguous request, not discussion, quotes, hypotheticals or one-off updates. set-here makes this chat the project's only push target, replacing any previous one. It cannot select a different chat. stop-here affects this chat only. Use clear-target only for explicit project-wide removal, even if the destination is elsewhere. For allow-user or deny-user select only intended people, including earlier mentions clarified by this admin. Exclude incidental and negated mentions. Ask if unclear. Use a separate call for each distinct operation. Group = this entire group. All settings changes take effect immediately. Do not request confirmation. Report the actual result.",
-    promptSnippet: "Inspect or change Lark push settings and bot access; management help",
-    promptGuidelines: ["For Lark bot access or push settings use lark_manage, never a verbal promise or file edit. Clarify only ambiguous changes or scope."],
+    description: "Admin only. help reads options. Change inbound access only on a direct, unambiguous request (never quotes, hypotheticals or one-offs). For allow-user/deny-user select only intended people (incl. clarified earlier mentions); exclude incidental/negated ones. Clarify if unclear. One op per call; group = whole group. Immediate effect, no confirmation; report actual result.",
+    promptSnippet: "Manage Lark inbound access or read help",
+    promptGuidelines: ["Use lark_manage for Lark inbound access, not verbal promises or file edits."],
     parameters: Type.Object({
-      operation: Type.String({ enum: ["target-status", "help", "set-here", "stop-here", "clear-target", "allow-user", "deny-user", "allow-group", "deny-group"] }),
-      targets: Type.Optional(Type.Array(Type.String({ description: "Required only for allow-user and deny-user. Current message: exact @_user_N or complete open_id. Earlier actual mention: prepend the original message header's Mention prefix (m…:@_user_N). Never infer IDs or use quotes." }), { minItems: 1 })),
+      operation: Type.String({ enum: ["help", "allow-user", "deny-user", "allow-group", "deny-group"] }),
+      targets: Type.Optional(Type.Array(Type.String({ description: "allow-user/deny-user only. Current: exact @_user_N or open_id. Earlier mention: header prefix m…:@_user_N. Never infer IDs or use quotes." }), { minItems: 1 })),
     }, { additionalProperties: false }),
-    execute: async (_id, { operation, targets }, signal) => {
-      signal?.throwIfAborted();
-      if (!forwardReply || !deliveryId) throw new Error("This operation requires a current Lark message.");
-      const response = await request({ action: "manage", deliveryId, operation, targets }, signal);
-      if (!response.ok) throw new Error(response.text);
-      return { content: [{ type: "text", text: response.text }], details: {} };
-    },
+    execute: (_id, { operation, targets }, signal) => inbound({ action: "manage", operation, targets }, signal),
   });
-  if (socketPath) registerPushTools(pi, {
-    push: (value) => request({ action: "push", text: value }),
-    async reply(message, signal) {
-      if (forwardReply && message.text !== undefined)
-        throw new Error("Text replies are automatic on this turn. Answer directly or send just the file. Nothing sent.");
-      signal?.throwIfAborted();
-      return request({ action: "reply", ...message, deliveryId }, signal);
-    },
+  if (socketPath) registerSendTool(pi, async (message, _ctx, signal) => {
+    const isOriginChat = forwardReply && message.text !== undefined && (
+      (activeChatId !== undefined && message.to === activeChatId) ||
+      (activeChatType === "p2p" && activeUserId !== undefined && message.to === activeUserId)
+    );
+    if (isOriginChat)
+      throw new Error("Text replies are automatic on this turn. Answer directly, or send only an image/file to this chat (or send text to a different chat_id/open_id). Nothing sent.");
+    signal?.throwIfAborted();
+    const source = forwardReply && deliveryId ? deliveryId : activeSource;
+    return request({ action: "send", ...message, ...(source && { deliveryId: source }) }, signal);
   });
   pi.on("session_start", (_event, eventCtx) => {
     ctx = eventCtx;
@@ -251,20 +301,21 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       ctx.ui.notify(t.reopen, "error"); ctx.shutdown(); return;
     }
     // Generic session entrance. Bind the request before any asynchronous
-    // authorization. Checking a deferred return never opens a new entrance.
+    // authorization.
     pi.events.emit("pi:session-entry", {
       ctx: eventCtx,
       current() {
-        const id = deliveryId;
-        if (!forwardReply || !id) throw Error("An active Lark message is required for a new request. Background events do not grant access. Reserve a peer continuation during the original request.");
+        // A live registered job can recheck its original sender, never a sender claimed in event text.
+        const source = () => forwardReply ? deliveryId : activeSource;
+        const id = source();
+        if (!id) throw Error("An active Lark message is required for a new request. Background events do not grant access.");
         function check() {
-          if (id !== deliveryId || stopping || !forwardReply)
-            throw Error("The Lark turn has ended.");
+          if (id !== source() || stopping) throw Error("The Lark turn has ended.");
         }
         return {
           signal: continuations.signal,
-          reviewKey,
           async command(name: string, input?: string, signal?: AbortSignal) {
+            if (!forwardReply) throw Error("Commands require an active chat message.");
             check();
             signal?.throwIfAborted();
             const result = await request({ action: "command", deliveryId: id, name, input }, signal);
@@ -280,47 +331,6 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
             check();
             if (!result.ok) throw Error(result.text);
           },
-          receipt(summary: string) {
-            check();
-            emit({ type: "progress", text: summary });
-          },
-          // Match two real deliveries in the pane, never sender IDs supplied by a tool.
-          async verify(destination: object, signal?: AbortSignal) {
-            check();
-            const token = deferred.get(destination);
-            if (!token) throw Error("Unknown deferred reply.");
-            signal?.throwIfAborted();
-            const result = await request({ action: "check-return", token, deliveryId: id }, signal);
-            check();
-            signal?.throwIfAborted();
-            if (!result.ok) throw Error(result.text);
-          },
-          defer() {
-            check();
-            let token = randomBytes(16).toString("hex");
-            send({ type: "defer", id: token, deliveryId: id });
-            const run = async (payload: ResumeRequest, signal: AbortSignal) => {
-              signal.throwIfAborted();
-              const result = await request(payload, signal);
-              if (!result.ok) throw Error(result.text);
-            };
-            const reply = Object.assign((text: string, signal: AbortSignal) => run({ action: "resume", token, text }, signal), {
-              // Each direct report consumes its own token. Only the controller
-              // can bind the successor to the original (still live) grant.
-              async report(text: string, signal: AbortSignal) {
-                const next = randomBytes(16).toString("hex");
-                const previous = token;
-                token = next;
-                deferred.set(reply, next);
-                await run({ action: "resume", token: previous, text, next }, signal);
-              },
-              discard: () => send({ type: "discard", token }),
-              check: (signal: AbortSignal) => run({ action: "check-return", token }, signal),
-              interrupted: (signal: AbortSignal, terminal = false) => run({ action: terminal ? "end-return" : "interrupted", token }, signal),
-            });
-            deferred.set(reply, token);
-            return reply;
-          },
         };
       },
     });
@@ -332,6 +342,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   // Pi appends nextTurn and before_agent_start context to the initial
   // prompt batch. Only that batch, not later steering, inherits the trigger.
   let initialLarkBatch = false;
+  let openingJob: object | undefined;
   // Pi may continue a failed or truncated attempt without another input.
   // A new input, unlike another assistant attempt, ends the previous reply.
   let pendingEnd: Extract<WorkerEvent, { type: "done" }> | undefined;
@@ -341,12 +352,19 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   };
   pi.on("before_agent_start", event => {
     initialLarkBatch = event.messageType === "custom" && event.message.customType === inputType;
+    openingJob = event.messageType === "custom" ? event.message.details as object : undefined;
   });
   pi.on("message_start", (event) => {
     // Pi emits inputs here when consumed, not when queued.
     if (event.message.role === "user" || event.message.role === "custom") {
       const direct = event.message.role === "custom" && event.message.customType === inputType;
-      if (!direct && event.message.role === "custom" && initialLarkBatch && forwardReply) return;
+      if (!direct && event.message.role === "custom") {
+        if (initialLarkBatch && forwardReply) return;
+        if (openingJob && activeSource && !offers.has(event.message.details as object)) return;
+      }
+      retire();
+      if (event.message.role === "custom" && !direct) enterJob(event.message.details as object);
+      if (event.message.role !== "custom" || event.message.details !== openingJob) openingJob = undefined;
       finishPending();
       if (!direct) {
         initialLarkBatch = false;
@@ -355,13 +373,21 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       }
       release();
       if (direct && event.message.role === "custom") {
-        deliveryId = (event.message.details as { deliveryId?: string } | undefined)?.deliveryId;
-        reviewKey = {};
+        const details = event.message.details as { deliveryId?: string; chatId?: string; userId?: string; chatType?: "p2p" | "group" } | undefined;
+        deliveryId = details?.deliveryId;
+        activeChatId = details?.chatId;
+        activeUserId = details?.userId;
+        activeChatType = details?.chatType;
+      } else {
+        activeChatId = undefined;
+        activeUserId = undefined;
+        activeChatType = undefined;
       }
       forwardReply = direct;
     }
     if (event.message.role === "assistant") {
       initialLarkBatch = false;
+      openingJob = undefined;
       pendingEnd = undefined;
       emit({ type: "text", text: "" });
     }
@@ -396,7 +422,10 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   });
   pi.on("tool_execution_start", (event) => emit({ type: "progress", text: t.runningTool(event.toolName) }));
   pi.on("tool_execution_end", (event) => emit({ type: "progress", text: event.isError ? t.toolFailed(event.toolName) : t.toolFinished(event.toolName) }));
-  pi.on("agent_settled", (event) => {
+  pi.on("agent_start", () => { running = true; });
+  pi.on("agent_settled", async (event) => {
+    running = false;
+    retire();
     release();
     // A tool or retry can be aborted without another assistant message.
     // Neither a partial snapshot nor a tool receipt is a final answer.
@@ -404,7 +433,9 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (pendingEnd) finishPending();
     else if (outputOpen || queuedText !== undefined) emit({ type: "done", text: "" });
     initialLarkBatch = false;
+    openingJob = undefined;
     forwardReply = false;
+    await steer();
   });
   pi.on("ui_prompt_start", () => { if (outputOpen) emit({ type: "progress", text: t.waiting }); });
   const blockSwitch = () => {

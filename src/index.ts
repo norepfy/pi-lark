@@ -6,16 +6,17 @@ import { join } from "node:path";
 import { realpath } from "node:fs/promises";
 import { lstatSync, watch, type FSWatcher } from "node:fs";
 import { acquireLock, ControllerBusy, inspectLock, loadConfig, prepareState, readConfigSnapshot, saveCredentials, STATE_DIR_NAME, updateConfig } from "./storage.ts";
-import { botBadge, configuredPushTarget, DeliveryError } from "./types.ts";
+import { botBadge, DeliveryError } from "./types.ts";
 import type { BotController } from "./controller.ts";
-import { registerPushTools } from "./push-tools.ts";
-import { pushViaOwner, servePush } from "./push-ipc.ts";
+import { registerSendTool } from "./push-tools.ts";
+import { deliverSend } from "./send.ts";
+import { servePush } from "./push-ipc.ts";
 import { requireHerdr } from "./herdr.ts";
 import { missingBotPermissions, permissionInstructions, probeRegistrationDomain, PermissionPolicyError, type PermissionFailure, type RegisteredBot } from "./registration.ts";
 
 const GRANT_RECHECK_MS = 30_000;
 
-const commands = ["link", "push", "help"];
+const commands = ["link", "help"];
 function connectionLabel(state: string | undefined, t: ReturnType<typeof ui>) {
   switch (state) {
     case "starting": return t.starting;
@@ -250,18 +251,18 @@ export default function larkBot(pi: ExtensionAPI): void {
       ctx.ui.notify(error instanceof UiError ? error.render(t) : t.restoreFailed, "error");
     }
   });
-  // Herdr non-owners can push via the owner even if binding happens after startup.
-  if (inHerdr()) registerPushTools(pi, { push: async (text, ctx) => {
-    if (!ctx.isProjectTrusted()) return { ok: false, text: "Trust the project before using Lark push." };
-    if (!inHerdr() || shuttingDown) return { ok: false, text: "Run Pi in Herdr to use Lark push." };
+  // Any trusted local session (listener or non-listener) can send directly via the project's bot config.
+  registerSendTool(pi, async (message, ctx) => {
+    if (!ctx.isProjectTrusted()) return { ok: false, text: "Trust the project before using lark_send." };
+    if (shuttingDown) return { ok: false, text: "Pi is shutting down. Nothing sent." };
     const cwd = await realpath(ctx.cwd);
     const stateDir = join(cwd, CONFIG_DIR_NAME, STATE_DIR_NAME);
     const config = await loadConfig(stateDir);
-    if (!config?.adminId)
-      return { ok: false, text: "The Lark bot is not listening for this project." };
-    if (controller && started?.cwd === cwd && started.appId === config.appId) return controller.push(text);
-    return pushViaOwner(stateDir, cwd, config.appId, text);
-  } });
+    if (!config) return { ok: false, text: "No Lark bot configured for this project. Run /lark link first. Nothing sent." };
+    const { LarkTransport } = await import("./lark.ts");
+    const transport = new LarkTransport(config, undefined, undefined, undefined, cwd);
+    return deliverSend(transport, message);
+  });
   pi.registerCommand("lark", {
     get description() { return t.description; },
     getArgumentCompletions(prefix) {
@@ -294,7 +295,6 @@ export default function larkBot(pi: ExtensionAPI): void {
         if (!command && !automatic) {
           const config = await loadConfig(stateDir), status = controller?.status;
           t = ui(config?.locale);
-          const target = status?.pushTarget ?? configuredPushTarget(config);
           const lock = await inspectLock(stateDir);
           const listener = status?.active ? t.active
             : lock.state === "running" ? t.otherOwner(lock.pid ?? "?")
@@ -309,21 +309,9 @@ export default function larkBot(pi: ExtensionAPI): void {
               ? ["🥚 " + (missingPermissions.policy?.message ?? (t.pending + (config.adminId ? t.backgroundCheck : "")))] : []),
             t.admin + (config?.adminId ?? t.notBound),
             t.users(config?.allowlist.length ?? 0, config?.groups?.length ?? 0, status?.users ?? 0, status?.queued ?? 0),
-            t.target(target ? `${target.chatType === "group" ? t.group : t.dm} ${target.chatId}` : t.noPush),
             ...(status?.sessions.map((s) => `${s.userId} → ${t.pane}${s.paneId ?? t.starting} · ${s.connected ? t.connected : t.offline}`) ?? []),
             t.storage + stateDir,
           ].join("\n"), "info");
-          return;
-        }
-        if (command === "push") {
-          const config = await loadConfig(stateDir);
-          t = ui(config?.locale);
-          if (rest) { ctx.ui.notify(t.pushUsage, "warning"); return; }
-          if (!config) throw new Error(t.linkFirst);
-          const current = controller?.status.pushTarget ?? configuredPushTarget(config);
-          ctx.ui.notify(current
-            ? t.target(`${current.chatType === "group" ? t.group : t.dm} ${current.chatId}`)
-            : t.noPushTarget, "info");
           return;
         }
         if (command === "link") {
@@ -469,7 +457,7 @@ export default function larkBot(pi: ExtensionAPI): void {
           await instance.start();
           if (shuttingDown || !instance.status.active) { await stop(); return; }
           startupFinished = true;
-          closePush = await servePush(stateDir, cwd, config.appId, release!.token, (text) => instance.push(text));
+          closePush = await servePush(stateDir, cwd, config.appId, release!.token);
           if (shuttingDown || !instance.status.active) { await stop(); return; }
           started = { cwd, appId: config.appId, brand: config.brand };
           refreshBadge(ctx);

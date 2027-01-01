@@ -13,67 +13,11 @@ import { CardUpdateRateLimit, DeliveryError } from "./types.ts";
 import { isMissing, readConfigSnapshot, readPrivateJson, updateConfig, writePrivateJson } from "./storage.ts";
 import { help, permitted, routes, sessionAction, matchConfiguredCommand, hasContext, type SessionAction, type ConfiguredCommandMatch } from "./commands.ts";
 import { changeResult, MentionHistory, noManagementRequest, resolveManagement, type ManagementChange } from "./management.ts";
-import { MAX_PROMPT_BYTES, checkReply, validReturn, configuredPushTarget, type ChatReply, conversationKey, type BotConfig, type ThinkingState, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type Sender, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
+import { deliverSend, splitText, type SendMessage } from "./send.ts";
+import { MAX_PROMPT_BYTES, conversationKey, type BotConfig, type ThinkingState, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type Sender, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { thinkingCard, modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
 
-function deliveryFailure(error: unknown): string {
-  if (error instanceof DeliveryError && !error.uncertain) return "Not sent. " + error.message;
-  const reason = error instanceof DeliveryError ? error.message : "No confirmation from Lark.";
-  return "Delivery unknown. " + reason + " Check chat before retrying.";
-}
-
-/** Where a full part may end: after a blank line, else a line break, else a sentence end, if that is in its second half. */
-function breakPoint(part: string): number {
-  for (const pattern of [/\n\s*\n/g, /\n/g, /[。！？；.!?;]\s*/g]) {
-    let end = -1;
-    for (const match of part.matchAll(pattern)) end = match.index! + match[0].length;
-    if (end >= part.length / 2) return end;
-  }
-  return part.length;
-}
-
-/** Conservative UTF-8 payload bound, including room for card JSON overhead. Parts end at paragraph, line or sentence breaks when possible. */
-export function splitText(text: string, maxBytes = 12_000): string[] {
-  if (maxBytes < 4) throw new Error("maxBytes must be at least 4");
-  const parts: string[] = [];
-  let part = "", bytes = 0;
-  for (const char of text) {
-    const size = Buffer.byteLength(char);
-    if (bytes + size > maxBytes) {
-      const end = breakPoint(part);
-      parts.push(part.slice(0, end));
-      part = part.slice(end); bytes = Buffer.byteLength(part);
-      if (bytes + size > maxBytes) { parts.push(part); part = ""; bytes = 0; }
-    }
-    part += char; bytes += size;
-  }
-  if (part) parts.push(part);
-  return parts;
-}
-
-/** Count Markdown header/separator pairs, not pipes in data or fenced examples. */
-function splitPush(body: string): string[] {
-  const lines = body.split("\n"), parts: string[] = [];
-  let start = 0, tables = 0, fence = "";
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (fence) {
-      if (line.startsWith(fence) && [...line].every(c => c === fence[0])) fence = "";
-      continue;
-    }
-    fence = line.match(/^(?:`{3,}|~{3,})/)?.[0] ?? "";
-    if (fence || !line.includes("|") || !lines[i + 1]?.includes("|")) continue;
-    const cells = lines[i + 1].trim().replace(/^\||\|$/g, "").split("|");
-    if (!cells.every(cell => /^:?-+:?$/.test(cell.trim()))) continue;
-    if (++tables > 4) {
-      parts.push(...splitText(lines.slice(start, i).join("\n") + "\n"));
-      start = i;
-      tables = 1;
-    }
-    i++; // separator
-  }
-  return parts.concat(splitText(lines.slice(start).join("\n")));
-}
+export { splitText };
 
 /** One in-flight edit and one coalesced pending snapshot, never an unbounded token queue. */
 export class ProgressMessage {
@@ -86,7 +30,10 @@ export class ProgressMessage {
   private nextEditAt = 0;
   private cooldown = 0;
   constructor(private stream: ReplyStream, private interval = 350,
-    private onError: (error: unknown) => void = () => {}) {}
+    private onError: (error: unknown) => void = () => {}, initial = "") {
+    this.sent = initial;
+    this.latest = initial;
+  }
   set(text: string): void {
     if (this.ended) return;
     this.latest = splitText(text)[0] ?? "";
@@ -126,21 +73,14 @@ export class ProgressMessage {
       this.schedule();
     });
   }
-  async finish(final: string | { recallOrShow: string } | undefined, signal?: AbortSignal): Promise<void> {
+  async finish(final: string | undefined, signal?: AbortSignal): Promise<void> {
     if (this.ended) return;
     this.ended = true;
     clearTimeout(this.timer);
     try {
       await this.pending;
       if (final === undefined || signal?.aborted) return;
-      if (typeof final === "string") return await this.writeFinal(final, signal);
-      // Closing the stream alone leaves the last draft visible. A tenant's
-      // recall window can expire; then retire the status on that same card.
-      if (this.stream.recall) {
-        try { await this.stream.recall(); return; }
-        catch (error) { this.onError(error); }
-      }
-      await this.writeFinal(final.recallOrShow, signal);
+      await this.writeFinal(final, signal);
     } finally {
       // A delivered answer must not be retried or truncated by cleanup errors.
       await this.stream.close().catch(this.onError);
@@ -184,10 +124,16 @@ class ChatOutput {
     if (!this.card) {
       const card = { silent: false, ready: this.tail.then(async () => {
         if (this.closed || card.silent) return undefined;
-        const stream = await this.transport.startStream(this.chatId, t.working);
-        const progress = new ProgressMessage(stream, this.interval, this.onError);
+        const current = event.type === "done" ? text : (this.text ? `${this.status}\n\n${this.text}` : this.status);
+        const initial = splitText(current)[0] ?? t.working;
+        const stream = await this.transport.startStream(this.chatId, initial);
+        const progress = new ProgressMessage(stream, this.interval, this.onError, initial);
         if (this.closed) { await progress.finish(undefined); return undefined; }
-        if (this.card === card) { this.progress = progress; progress.set(`${this.status}\n\n${this.text}`); }
+        if (this.card === card) {
+          this.progress = progress;
+          const latest = this.text ? `${this.status}\n\n${this.text}` : this.status;
+          if (latest !== initial) progress.set(latest);
+        }
         return progress;
       }) };
       this.card = card;
@@ -195,13 +141,13 @@ class ChatOutput {
     }
     if (event.type === "done") {
       const card = this.card;
-      // A queued preview can still be skipped; an already sent one needs recall.
+      // A queued preview can still be skipped; an already sent one finishes cleanly in place.
       card.silent = !text;
       this.card = undefined; this.progress = undefined; this.text = ""; this.status = "";
       this.tail = card.ready.then(async (progress) => {
         if (!progress) return;
         if (this.closed) { await progress.finish(undefined); return; }
-        if (card.silent) return progress.finish({ recallOrShow: t.ended }, this.stop.signal);
+        if (card.silent) return progress.finish(t.ended, this.stop.signal);
         const [first, ...rest] = splitText(text);
         await progress.finish(first!, this.stop.signal);
         for (const part of rest) {
@@ -213,7 +159,7 @@ class ChatOutput {
         if (!this.closed && !card.silent) await this.transport.send(this.chatId,
           t.incomplete).catch(this.onError);
       });
-    } else this.progress?.set(`${this.status}\n\n${this.text}`);
+    } else this.progress?.set(this.text ? `${this.status}\n\n${this.text}` : this.status);
   }
   drain(): Promise<void> { return this.tail; }
   close(): void {
@@ -259,11 +205,9 @@ interface Channel {
   output: ChatOutput;
   chatId: string;
   groupId?: string;
-  lastUserId: string;
   // Changing speakers must not revoke another member's in-flight send.
   replies: Map<string, symbol>;
   mentions?: MentionHistory;
-  returning?: Promise<void>;
 }
 export interface ControllerOptions {
   config: BotConfig;
@@ -287,8 +231,6 @@ export interface ControllerOptions {
   onStopped?: () => void;
 }
 
-/** Pushes are unsolicited, so bound both their size and their rate. */
-const PUSH_WINDOW_MS = 60_000, PUSH_MAX_PER_WINDOW = 20, PUSH_MAX_PARTS = 4;
 /** Addressed but unusable. Answering beats silence, which is indistinguishable from a lost message. */
 function unsupportedNote(message: IncomingMessage, locale?: Locale): string {
   const t = ui(locale);
@@ -332,7 +274,7 @@ export class BotController {
   // Admission order is global across chats. Worker requests carry only a delivery
   // ID; the original message and its live session grant stay in this process.
   private nextOrder = 0;
-  private managementSources = new WeakMap<IncomingMessage, { order: number; grant?: symbol }>();
+  private managementSources = new WeakMap<IncomingMessage, { order: number; grant?: symbol; stops?: number }>();
   private readonly lastChange = new Map<string, { order: number; actions: Set<string> }>();
   private readonly rejected = new Set<string>();
   private admission: Promise<void> = Promise.resolve();
@@ -341,10 +283,6 @@ export class BotController {
   private readonly cards = new InteractionCards();
   private readonly senderCalls = new Map<AbortController, SenderCall>();
   private readonly channels = new Map<string, Channel>();
-  private get pushTarget(): PushTarget | undefined {
-    return configuredPushTarget(this.options.config);
-  }
-  private pushBudget: Array<{ at: number; pending: boolean }> = [];
   private readonly onError: (error: unknown) => void;
   private configWatcher?: FSWatcher;
   private configFingerprint?: string;
@@ -360,7 +298,6 @@ export class BotController {
   private get t() { return ui(this.locale); }
   get status() { return { active: this.active, connection: this.options.transport.state ?? (this.active ? "connected" : "stopped"), users: this.users.size,
     allowlisted: this.options.config.allowlist.length, sessions: this.options.workers.list?.() ?? [],
-    pushTarget: this.pushTarget ? { chatId: this.pushTarget.chatId, chatType: this.pushTarget.chatType } : undefined,
     queued: [...this.users.values()].reduce((n, u) => n + u.jobs.length, 0) }; } // pending handoffs, not model jobs
 
   async start(): Promise<void> {
@@ -597,15 +534,16 @@ export class BotController {
           await this.options.transport.send(message.chatId, unsupportedNote(message, this.locale), message.id);
           return;
         }
+        if (configuredCommand === "silent") return;
         if (configuredCommand === "help") {
           await this.options.transport.send(message.chatId, help(message, this.options.config, this.locale), message.id);
           return;
         }
         if (configuredCommand) {
           const current = matchConfiguredCommand(message, this.options.config);
-          if (!current || current === "help" || current.name !== configuredCommand.name ||
+          if (!current || current === "help" || current === "silent" || current.name !== configuredCommand.name ||
               !!current.item !== !!configuredCommand.item || JSON.stringify(current.def) !== JSON.stringify(configuredCommand.def)) {
-            if (this.active) await this.options.transport.send(message.chatId,
+            if (this.active && current !== "silent") await this.options.transport.send(message.chatId,
               this.t.changedCommand(configuredCommand.name), message.id);
             return;
           }
@@ -621,7 +559,7 @@ export class BotController {
         await this.execute(message, stops, controller, management);
       };
       // Interrupts must bypass the FIFO and its capacity limit, but not authorization.
-      if (configuredCommand && configuredCommand !== "help" && configuredCommand.item && sessionAction(configuredCommand.item) === "stop") { await run(); return; }
+      if (configuredCommand && configuredCommand !== "help" && configuredCommand !== "silent" && configuredCommand.item && sessionAction(configuredCommand.item) === "stop") { await run(); return; }
       let queue = this.users.get(key);
       if (!queue) { queue = { jobs: [], stops: 0 }; this.users.set(key, queue); }
       if (full(queue, !!configuredCommand) || Buffer.byteLength(message.text) > MAX_PROMPT_BYTES) {
@@ -683,49 +621,27 @@ export class BotController {
   private async applyChange(message: IncomingMessage, intent: ManagementChange,
     signal: AbortSignal) {
     const { config, stateDir } = this.options;
-    let alreadyClear = false;
     const saved = await updateConfig(stateDir, (current) => {
       signal.throwIfAborted();
       if (!this.active || current.appId !== config.appId || current.appSecret !== config.appSecret ||
           current.brand !== config.brand || current.adminId !== message.userId)
         throw new WorkspaceError("Admin or app settings changed. No action taken.");
-      if (!("scope" in intent) && JSON.stringify(current.pushTarget) !== JSON.stringify(config.pushTarget))
-        throw new WorkspaceError("Push target changed concurrently. Nothing changed by this request. Check the current target.");
-      switch (intent.action) {
-        case "set-target":
-          current.pushTarget = { version: 1, appId: current.appId, chatId: message.chatId,
-            chatType: message.chatType ?? "p2p", setBy: message.userId, setAt: new Date().toISOString() };
-          break;
-        case "stop-here": case "clear-target": {
-          const target = configuredPushTarget(current);
-          if (!target && intent.action === "clear-target") { alreadyClear = true; break; }
-          if (!target || (intent.action === "stop-here" &&
-              (target.chatId !== message.chatId || target.chatType !== (message.chatType ?? "p2p"))))
-            throw new WorkspaceError("This chat is not the push target. No other chat was changed.");
-          current.pushTarget = null;
-          break;
-        }
-        case "allow": case "deny": {
-          const group = intent.scope === "group";
-          if (group && (message.chatType !== "group" || message.chatId !== intent.id)) throw new Error("Group chat mismatch.");
-          if (!group && intent.ids.includes(message.userId)) throw new WorkspaceError("You cannot change the administrator in chat.");
-          const key = group ? "groups" : "allowlist";
-          const subjects = new Set(current[key]);
-          for (const id of group ? [intent.id] : intent.ids) {
-            if (intent.action === "allow") subjects.add(id); else subjects.delete(id);
-          }
-          current[key] = [...subjects].sort();
-          break;
-        }
+      const group = intent.scope === "group";
+      if (group && (message.chatType !== "group" || message.chatId !== intent.id)) throw new Error("Group chat mismatch.");
+      if (!group && intent.ids.includes(message.userId)) throw new WorkspaceError("You cannot change the administrator in chat.");
+      const key = group ? "groups" : "allowlist";
+      const subjects = new Set(current[key]);
+      for (const id of group ? [intent.id] : intent.ids) {
+        if (intent.action === "allow") subjects.add(id); else subjects.delete(id);
       }
+      current[key] = [...subjects].sort();
       // Check the entire batch under the config lock, then reserve it before
       // writing. An uncertain write must not be replayed by the same delivery.
       const source = this.managementSources.get(message);
       const channel = this.channels.get(conversationKey(message));
       if (!source?.grant || channel?.replies.get(message.userId) !== source.grant || channel.worker.isConnected?.() === false)
         throw new WorkspaceError("Management request expired. Nothing changed.");
-      const keys = !("scope" in intent) ? ["push"]
-        : intent.scope === "group" ? ["group:" + intent.id] : intent.ids.map(id => "user:" + id);
+      const keys = intent.scope === "group" ? ["group:" + intent.id] : intent.ids.map(id => "user:" + id);
       for (const key of keys) {
         const last = this.lastChange.get(key);
         if (last && last.order > source.order)
@@ -740,12 +656,8 @@ export class BotController {
       }
     });
     await this.syncConfig();
-    if (alreadyClear) return this.describeTarget();
     this.options.onNotice?.(changeResult(intent, !!saved.groups?.length, config.locale));
-    const text = changeResult(intent, !!saved.groups?.length, "en");
-    if ("scope" in intent) return text;
-    const target = intent.action === "set-target" ? saved.pushTarget : config.pushTarget;
-    return target ? `${text} ${target.chatType} ${target.chatId}` : text;
+    return changeResult(intent, !!saved.groups?.length, "en");
   }
 
   private disableReplies(key: string, bypassedQueue = false): void {
@@ -759,10 +671,13 @@ export class BotController {
     }
   }
 
-  // Dispatch abort immediately, in admission order. Only the reply needs
-  // to wait for the worker's IPC acknowledgement (up to ten seconds).
+  // Dispatch abort immediately, in admission order. Like native Esc, this stops
+  // the current turn without cancelling pending timers or valid future reports.
   private async interrupt(key: string): Promise<string> {
-    this.disableReplies(key, true);
+    const queue = this.users.get(key);
+    if (queue) queue.stops++;
+    const channel = this.channels.get(key);
+    if (channel) channel.mentions = undefined;
     const current = this.running.get(key), worker = this.liveChannel(key)?.worker;
     // While Pi is busy, interrupt the active turn, not the next waiting input.
     if (!current?.waiting || !worker) current?.controller.abort();
@@ -813,6 +728,11 @@ export class BotController {
   private async executeCommand(message: IncomingMessage, key: string, value: ConfiguredCommandMatch, action: SessionAction): Promise<void> {
     const { transport, workers } = this.options;
     const label = "/" + value.name;
+    if (action === "help") {
+      if (value.arg || hasContext(message)) { this.controlReply(message, this.t.usage(label)); return; }
+      await transport.send(message.chatId, help(message, this.options.config, this.locale), message.id);
+      return;
+    }
     if (action === "stop") {
       this.controlReply(message, value.arg ? this.t.stopUsage(label) : this.interrupt(key));
       return;
@@ -970,7 +890,6 @@ export class BotController {
     if (!this.active) return { ok: false, text: "The Lark bot is not listening." };
     if (request.action === "workspace" || request.action === "entry" || request.action === "manage" || request.action === "command" || request.action === "card") {
       const channel = this.channels.get(key), chat = channel?.chatId, { config, transport } = this.options;
-      const t = ui(config.locale);
       const group = key.startsWith("group:");
       if (!chat || (group ? key !== "group:" + chat : key !== request.senderId))
         return { ok: false, text: "Sender or chat does not match this session." };
@@ -1046,6 +965,7 @@ export class BotController {
           const source = request.management;
           const delivery = source && this.managementSources.get(source);
           if (!source || !grant || delivery?.grant !== grant || channel.replies.get(request.senderId) !== grant ||
+              delivery?.stops !== this.users.get(key)?.stops ||
               channel.worker.isConnected?.() === false || source.userId !== request.senderId ||
               source.chatId !== chat || conversationKey(source) !== key)
             throw new WorkspaceError(noManagementRequest);
@@ -1054,44 +974,8 @@ export class BotController {
           if (!change)
             throw new WorkspaceError("Could not verify the target. Use this chat, the entire group, current @_user_N keys or complete open_ids, or a recent mention with its original prefix. If unavailable, ask for a fresh mention. Nothing changed.");
           if (change.action === "help")
-            return { ok: true, text: "An admin can grant or revoke access for users or this group, set this chat as the project's only push target, stop pushes here, or clear the project target from any chat. Explicit changes apply immediately without confirmation. Chat commands: /help. Read the copyable interactive command example locally at " + fileURLToPath(new URL("./demo.ts", import.meta.url)) };
-          if (change.action === "target-status")
-            return { ok: true, text: this.describeTarget() };
+            return { ok: true, text: "An admin can grant or revoke inbound access for users or this group. Explicit changes apply immediately without confirmation. Chat commands: /help. Read the copyable interactive command example locally at " + fileURLToPath(new URL("./demo.ts", import.meta.url)) };
           return { ok: true, text: await this.applyChange(source, change, active) };
-        }
-        if (request.interrupted) {
-          try { await transport.send(chat, t.returnInterrupted, undefined, check); }
-          catch (error) { return { ok: false, text: deliveryFailure(error) }; }
-        } else if (request.replyText !== undefined) {
-          if (!validReturn(request.replyText)) throw new WorkspaceError("Invalid or oversized deferred answer. Nothing sent.");
-          // Concurrent peer answers must not interleave their parts.
-          const previous = channel.returning;
-          let finish!: () => void;
-          channel.returning = new Promise<void>(resolve => { finish = resolve; });
-          await previous;
-          const parts = splitText(request.replyText);
-          let sent = 0;
-          try {
-            for (const part of parts) {
-              await check();
-              await transport.send(chat, part, undefined, check);
-              sent++;
-            }
-          } catch (error) {
-            this.onError(error);
-            // Never replay a part, even if its delivery is uncertain. A separate
-            // status notice may still reach the original, still-authorized chat.
-            let notified = false;
-            try {
-              await check();
-              await transport.send(chat, t.returnFailed, undefined, check);
-              notified = true;
-            } catch { /* The worker must learn of the failure even if the notice fails. */ }
-            const failure = error instanceof WorkspaceError ? error.message : deliveryFailure(error);
-            return { ok: false, text: `Deferred answer: ${sent}/${parts.length} parts confirmed. ${failure} ` +
-              (notified ? "Chat notified." : "Could not confirm delivery of the failure notice.") };
-          } finally { finish(); }
-          return { ok: true, text: "Sent" };
         }
         return { ok: true, text: "" };
       } catch (error) {
@@ -1099,91 +983,31 @@ export class BotController {
         throw error;
       } finally { this.senderCalls.delete(call); }
     }
-    if (request.action === "push") return this.push(request.text);
-    if (request.action === "reply") return this.reply(key, request, signal, request.senderId);
+    if (request.action === "send") return this.send(key, request, signal, request.senderId);
     return { ok: false, text: "Unsupported action." };
   }
 
-  private async reply(key: string, message: ChatReply, signal: AbortSignal, senderId?: string): Promise<WorkerResponse> {
-    const error = checkReply(message);
-    if (error) return { ok: false, text: error };
-    const channel = this.liveChannel(key);
-    const userId = senderId ?? channel?.lastUserId;
-    const grant = userId && channel?.replies.get(userId);
-    if (!channel || !userId || !grant) return { ok: false, text: "Replies are disabled for this chat until a new authorized message arrives." };
-    const { transport } = this.options;
+  private async send(key: string, message: SendMessage, signal: AbortSignal, senderId?: string): Promise<WorkerResponse> {
+    if (senderId !== undefined) {
+      const channel = this.liveChannel(key);
+      const grant = channel?.replies.get(senderId);
+      if (!channel || !grant) {
+        return { ok: false, text: "Chat stopped or permissions changed." };
+      }
+      const check = async () => {
+        await this.syncConfig();
+        if (!this.active || signal.aborted || this.liveChannel(key)?.replies.get(senderId) !== grant ||
+            !this.isAllowed(senderId, channel.groupId))
+          throw new DeliveryError("Chat stopped or permissions changed.");
+      };
+      return deliverSend(this.options.transport, message, check, this.onError);
+    }
     const check = async () => {
       await this.syncConfig();
-      if (!this.active || signal.aborted || this.liveChannel(key)?.replies.get(userId) !== grant ||
-          !this.isAllowed(userId, channel.groupId))
-        throw new DeliveryError("Chat stopped or permissions changed.");
+      if (!this.active || signal.aborted)
+        throw new DeliveryError("Bot stopped.");
     };
-    const { path, name, text } = message;
-    if (path && !transport.sendFile) return { ok: false, text: "Files are not supported. Nothing sent." };
-    let fileSent = false;
-    try {
-      if (path) {
-        await check();
-        await transport.sendFile!(channel.chatId, path, name, check);
-        fileSent = true;
-      }
-      if (text) {
-        await check();
-        await transport.send(channel.chatId, text, undefined, check);
-      }
-    } catch (error) {
-      this.onError(error);
-      const status = deliveryFailure(error);
-      if (fileSent) return { ok: false, text: "File sent. Text: " + status };
-      return { ok: false, text: path && text ? "File: " + status + " Text not sent." : status };
-    }
-    return { ok: true, text: fileSent ? (text ? "File and text sent" : "File sent") : "Sent" };
-  }
-
-  describeTarget(): string {
-    if (!this.pushTarget) return "No push target configured. Ask the bot in the desired chat to set it as the push target.";
-    return `Current push target: ${this.pushTarget.chatType === "group" ? "group" : "DM"} ${this.pushTarget.chatId} (set at ${this.pushTarget.setAt || "unknown time"}).`;
-  }
-
-
-  /** Send an unsolicited message to the configured target. Never a reply, so it needs no source message. */
-  async push(text: string): Promise<WorkerResponse> {
-    // A file watcher is only a hint: a push can arrive before its callback.
-    if (this.active) await this.syncConfig();
-    if (!this.active) return { ok: false, text: "The Lark bot is not listening. Cannot push." };
-    const target = this.pushTarget;
-    if (!target) return { ok: false, text: "No push target configured. Cannot push." };
-    const body = text.trim();
-    if (!body) return { ok: false, text: "Empty push message." };
-    const all = splitPush(body), parts = all.slice(0, PUSH_MAX_PARTS);
-    if (all.length > PUSH_MAX_PARTS) parts[parts.length - 1] += "\n\n" + this.t.truncated;
-    const now = Date.now();
-    this.pushBudget = this.pushBudget.filter((card) => card.pending || now - card.at < PUSH_WINDOW_MS);
-    // Reserve the whole push; unsent cards must not expire while a network call is pending.
-    if (this.pushBudget.length + parts.length > PUSH_MAX_PER_WINDOW) {
-      return { ok: false, text: `Push rate limit reached (${PUSH_MAX_PER_WINDOW} messages per minute). Try again later.` };
-    }
-    const reservations = parts.map(() => ({ at: now, pending: true }));
-    this.pushBudget.push(...reservations);
-    try {
-      for (const [index, part] of parts.entries()) {
-        if (index > 0) await this.syncConfig();
-        if (!this.active) return { ok: false, text: "Bot stopped. Push interrupted." };
-        if (this.pushTarget?.chatId !== target.chatId || this.pushTarget.chatType !== target.chatType)
-          return { ok: false, text: "Push target changed. Remaining content not sent." };
-        await this.options.transport.send(target.chatId, part);
-        reservations[index]!.at = Date.now(); reservations[index]!.pending = false;
-      }
-    } catch (error) {
-      this.onError(error);
-      const sent = reservations.filter(card => !card.pending).length;
-      const part = parts.length > 1 ? `${sent}/${parts.length} sent. Part ${sent + 1}: ` : "";
-      return { ok: false, text: part + deliveryFailure(error) };
-    } finally {
-      for (const card of reservations) if (card.pending) { card.at = Date.now(); card.pending = false; }
-    }
-    const notice = all.length > parts.length ? " (Message truncated)" : "";
-    return { ok: true, text: `Sent to ${target.chatType === "group" ? "group" : "DM"} ${target.chatId}.${notice}` };
+    return deliverSend(this.options.transport, message, check, this.onError);
   }
 
   private async commandModel(key: string) {
@@ -1230,7 +1054,7 @@ export class BotController {
     const onConfig = (config: BotConfig) => {
       const current = matchConfiguredCommand(message, config);
       if (original.appSecret !== config.appSecret || original.brand !== config.brand ||
-          !this.isAllowed(message.userId, groupId, config) || !current || current === "help" || current.name !== name ||
+          !this.isAllowed(message.userId, groupId, config) || !current || current === "help" || current === "silent" || current.name !== name ||
           !current.item || current.item.ownerId !== action.ownerId || current.item.account !== action.account) revoked = true;
       if (revoked || JSON.stringify(def) !== JSON.stringify(routes(config)[name])) controller.abort(changed);
     };
@@ -1334,10 +1158,9 @@ export class BotController {
       const queue = this.users.get(key)!;
       let worker = await workers.open(key);
       signal.throwIfAborted();
-      // Only the head prompt probes Pi. Commands may pass it only on a busy
-      // response; an idle worker takes the original FIFO order.
-      handoff.waiting = !!worker.isIdle;
-      while (worker.isIdle && !(await worker.isIdle())) {
+      // Hand off to Pi as soon as a turn can start or accept a steer.
+      handoff.waiting = !!worker.readyForInput;
+      while (worker.readyForInput && !(await worker.readyForInput())) {
         signal.throwIfAborted();
         const command = queue.jobs.find(job => job.command);
         if (!command) {
@@ -1361,18 +1184,22 @@ export class BotController {
       let channel = this.channels.get(key);
       if (!channel || channel.worker !== worker || channel.chatId !== chatId) {
         channel?.output.close();
-        channel = { worker, chatId, groupId, lastUserId: userId, replies: new Map(),
+        channel = { worker, chatId, groupId, replies: new Map(),
           output: new ChatOutput(transport, chatId, this.options.streamInterval, this.onError, () => this.t) };
         this.channels.set(key, channel);
       }
       const output = channel.output;
-      const sender: Sender = { userId, chatType, chatId };
+      const sender: Sender = { userId, chatType, chatId,
+        canDeliver: async () => {
+          await this.syncConfig();
+          return this.active && !this.recalled.has(recallKey(id, chatId)) && this.isAllowed(userId, groupId);
+        } };
       if (this.users.get(key)?.stops === stops) {
-        channel.lastUserId = userId;
         if (!channel.replies.has(userId)) channel.replies.set(userId, Symbol());
         const source = management && this.managementSources.get(management);
         if (source && management) {
           source.grant = channel.replies.get(userId)!;
+          source.stops = stops;
           sender.management = management;
           // A stop replaces the sender grant; admin/app changes replace the source registry,
           // even if the same group pane and both users' ordinary access survive.
@@ -1382,13 +1209,12 @@ export class BotController {
           if (prefix) sender.mentionPrefix = prefix;
         }
       }
-      // No await between retiring the cancellation handle and submitting to Pi.
+      // A staged steer still checks for recall before entering Pi.
       this.pending.delete(recallKey(id, chatId));
       handoffStarted = true;
       await worker.run(request, (event) => {
         if (this.active) output.receive(event);
       }, signal, sender);
-      // Pi owns this input from here; a late recall must not interrupt it.
     } catch (error) {
       if (handoffStarted) this.disableReplies(key);
       else if (!this.recalled.has(recallKey(id, chatId))) this.undelivered?.push(original);

@@ -5,17 +5,10 @@ import type { IncomingMessage } from "./types.ts";
 
 export type ManagementChange =
   | { action: "allow" | "deny"; scope: "group"; id: string }
-  | { action: "allow" | "deny"; scope: "user"; ids: string[] }
-  | { action: "set-target" }
-  | { action: "stop-here" }
-  | { action: "clear-target" };
-type ManagementIntent = ManagementChange | { action: "target-status" } | { action: "help" };
+  | { action: "allow" | "deny"; scope: "user"; ids: string[] };
+type ManagementIntent = ManagementChange | { action: "help" };
 
 export const noManagementRequest = "No active administrator text request. Send plain text directly or reply to plain text, not a card. Nothing changed.";
-
-function isManagementQuery(operation: string): operation is "target-status" | "help" {
-  return operation === "target-status" || operation === "help";
-}
 
 /** Per live administrator conversation. Keep only verified mention bindings, never message or quote text. */
 export class MentionHistory {
@@ -57,9 +50,7 @@ export function resolveManagement(message: IncomingMessage, operation: string, t
     return { action: operation === "allow-user" ? "allow" : "deny", scope: "user", ids };
   }
   if (targets !== undefined) return;
-  if (isManagementQuery(operation)) return { action: operation };
-  if (operation === "set-here") return { action: "set-target" };
-  if (operation === "stop-here" || operation === "clear-target") return { action: operation };
+  if (operation === "help") return { action: operation };
   if ((operation === "allow-group" || operation === "deny-group") && message.chatType === "group")
     return { action: operation === "allow-group" ? "allow" : "deny", scope: "group", id: message.chatId };
 }
@@ -75,8 +66,6 @@ function literalOpenIds(text: string): string[] | undefined {
 
 export function changeResult(change: ManagementChange, hasGroups: boolean, locale?: Locale): string {
   const t = ui(locale);
-  if (change.action === "set-target") return t.targetSet;
-  if (change.action === "stop-here" || change.action === "clear-target") return t.cleared;
   const who = change.scope === "group" ? t.thisGroup : change.ids.join(", ");
   if (change.action === "allow") return t.granted(who);
   return t.revoked(who) + (change.scope === "user" && hasGroups ? t.groupStill : "");

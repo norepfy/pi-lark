@@ -7,8 +7,9 @@ const bundled: Record<string, BotCommandConfig> = {
   model: { action: "session.model" },
   thinking: { action: "session.thinking" },
   demo: { action: "example.pick", subcommands: { example: { action: "example.source" } } },
+  help: { action: "session.help" },
 };
-const actions = ["new", "stop", "model", "thinking"] as const;
+const actions = ["new", "stop", "model", "thinking", "help"] as const;
 export type SessionAction = typeof actions[number];
 export function sessionAction(def: CommandAction) {
   return "action" in def ? actions.find(key => def.action === "session." + key) : undefined;
@@ -64,7 +65,6 @@ export function validateCommands(value: unknown): Record<string, BotCommandConfi
   const commands: Record<string, BotCommandConfig> = {};
   for (const [name, raw] of Object.entries(value)) {
     if (!COMMAND_NAME.test(name)) throw new UiError(t => t.badName);
-    if (name.toLowerCase() === "help") throw new UiError(t => t.reserved(name));
     if (Object.hasOwn(bundled, name.toLowerCase()) && Object.keys(commands).some(k => k.toLowerCase() === name.toLowerCase()))
       throw new UiError(t => t.badDefaults);
     if (!object(raw)) throw new UiError(t => t.badAction(name));
@@ -89,7 +89,7 @@ export function hasContext(message: IncomingMessage): boolean {
   return !!(message.parentMessageId || message.quotedText || message.resourceReferences?.length || message.attachments?.length || message.mergedForward);
 }
 
-export function matchConfiguredCommand(message: IncomingMessage, config: BotConfig): ConfiguredCommandMatch | "help" | undefined {
+export function matchConfiguredCommand(message: IncomingMessage, config: BotConfig): ConfiguredCommandMatch | "help" | "silent" | undefined {
   const text = (message.commandText ?? message.text).trim();
   const token = text.match(/^\/([^\s]+)/)?.[1];
   if (!token) return;
@@ -99,11 +99,17 @@ export function matchConfiguredCommand(message: IncomingMessage, config: BotConf
   const commands = routes(config);
   const lower = raw.toLowerCase();
   const name = Object.hasOwn(bundled, lower) ? Object.keys(commands).find(k => k.toLowerCase() === lower) : raw;
+  const fallbackHelp = (): "help" | "silent" => {
+    const helpKey = Object.keys(commands).find(k => k.toLowerCase() === "help");
+    if (!helpKey) return "help";
+    const { root } = available(commands[helpKey]!, message, config);
+    return root && sessionAction(root) === "help" ? "help" : "silent";
+  };
   // An unbound command must not silently turn into an instruction to the agent.
-  if (!name || !Object.hasOwn(commands, name)) return "help";
+  if (!name || !Object.hasOwn(commands, name)) return fallbackHelp();
   const def = commands[name]!;
   const { root, children } = available(def, message, config);
-  if (!root && !Object.keys(children).length) return "help";
+  if (!root && !Object.keys(children).length) return name.toLowerCase() === "help" ? "silent" : fallbackHelp();
   const arg = text.slice(1 + raw.length).trim();
   const item = !arg || sessionAction(def) ? root : Object.hasOwn(children, arg) ? children[arg] : undefined;
   return { name, arg, def, item };
@@ -129,8 +135,10 @@ function available(def: BotCommandConfig, message: IncomingMessage, config: BotC
 
 export function help(message: IncomingMessage, config: BotConfig, locale?: Locale, only?: string) {
   const t = ui(locale);
-  const lines = only ? [] : [t.helpText];
-  for (const [name, def] of Object.entries(routes(config))) {
+  const all = routes(config);
+  const hasHelpRoute = Object.keys(all).some(k => k.toLowerCase() === "help");
+  const lines = only || hasHelpRoute ? [] : [t.helpText];
+  for (const [name, def] of Object.entries(all)) {
     if (only && only !== name) continue;
     const { root, children } = available(def, message, config);
     const entry = (label: string, item: CommandAction) => {

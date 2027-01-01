@@ -1,56 +1,39 @@
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { checkReply, MAX_PUSH_BYTES, type ChatReply, type WorkerResponse } from "./types.ts";
+import { checkSend, MAX_SEND_BYTES, type SendMessage } from "./send.ts";
+import type { WorkerResponse } from "./types.ts";
 
 /**
- * How this session reaches the bot. A worker pane holds no credentials and asks
- * the controller over IPC; the pi that hosts the controller calls it directly.
- * The tools themselves are identical either way.
+ * Outbound tool registration. Bound worker panes hold no credentials and forward
+ * over controller IPC; local sessions send directly using the project bot config.
  */
-export interface PushToolHandlers {
-  push(text: string, ctx: ExtensionContext): Promise<WorkerResponse>;
-  /** Only chat-bound workers supply this; the controller resolves the destination. */
-  reply?(message: ChatReply, signal?: AbortSignal): Promise<WorkerResponse>;
-}
-
-function result(response: WorkerResponse): { content: [{ type: "text"; text: string }]; details: object } {
-  // Pi marks a tool result as failed only when execute throws.
-  if (!response.ok) throw new Error(response.text);
-  return { content: [{ type: "text", text: response.text }], details: {} };
-}
-
-export function registerPushTools(pi: ExtensionAPI, handlers: PushToolHandlers): void {
+export function registerSendTool(
+  pi: ExtensionAPI,
+  send: (message: SendMessage, ctx: ExtensionContext, signal?: AbortSignal) => Promise<WorkerResponse>,
+): void {
   pi.registerTool({
-    name: "lark_push",
-    label: "Lark Push",
-    description: `Push to the project-wide Lark target (may differ from this chat). Maximum ${MAX_PUSH_BYTES} UTF-8 bytes.`,
-    promptSnippet: "Post a message to the configured Lark push target chat",
-    promptGuidelines: ["Use lark_push only for an explicit request to notify the project-wide target."],
+    name: "lark_send",
+    label: "Lark Send",
+    description: `Send text (≤${MAX_SEND_BYTES} B) and/or local image (≤10 MB) or file (≤30 MB). Never guess IDs, duplicate auto-replies or retry uncertain sends.`,
+    promptSnippet: "Send Lark text or media by ID",
     parameters: Type.Object({
-      text: Type.String({ description: "Plain text to post. Write it so it makes sense to readers who cannot see this conversation." }),
-    }),
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
-      if (!params.text.trim()) throw new Error("Empty push message.");
-      if (Buffer.byteLength(params.text) > MAX_PUSH_BYTES) throw new Error(`Push too long. Limit: ${MAX_PUSH_BYTES} bytes.`);
-      return result(await handlers.push(params.text, ctx));
-    },
-  });
-
-  if (handlers.reply) pi.registerTool({
-    name: "lark_reply",
-    label: "Reply to This Chat",
-    description: "Send requested files (≤30 MB) to this chat. Direct Lark answers are automatic. Background answers aren't: send requested updates here and check the result. Never relay local or unrelated content without explicit consent.",
-    parameters: Type.Object({
-      text: Type.Optional(Type.String({ description: "Later update, up to 12,000 UTF-8 bytes." })),
-      path: Type.Optional(Type.String({ description: "Absolute or workspace-relative file path." })),
-      name: Type.Optional(Type.String({ description: "Display name for the file." })),
+      to: Type.String({ description: "Exact chat_id (oc_…) or open_id (ou_…)." }),
+      text: Type.Optional(Type.String()),
+      path: Type.Optional(Type.String()),
+      name: Type.Optional(Type.String({ description: "Filename." })),
+      as: Type.Optional(Type.Union([Type.Literal("image"), Type.Literal("file")], {
+        description: "Defaults by extension.",
+      })),
     }, { additionalProperties: false }),
-    execute: async (_id, { text, path, name }, signal) => {
+    execute: async (_id, params, signal, _onUpdate, ctx) => {
       signal?.throwIfAborted();
-      const message = { text, path, name };
-      const error = checkReply(message);
+      const { to, text, path, name, as } = params;
+      const message = { to, text, path, name, as };
+      const error = checkSend(message);
       if (error) throw new Error(error);
-      return result(await handlers.reply!(message, signal));
+      const response = await send(message, ctx, signal);
+      if (!response.ok) throw new Error(response.text);
+      return { content: [{ type: "text", text: response.text }], details: {} };
     },
   });
 }

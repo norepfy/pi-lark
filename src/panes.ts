@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { privateDir, STATE_DIR_NAME, writePrivateJson } from "./storage.ts";
 import { noManagementRequest } from "./management.ts";
-import { checkReply, MAX_PUSH_BYTES, validReturn } from "./types.ts";
+import { checkSend } from "./send.ts";
 import type { BotConfig, ConversationWorker, ModelSpec, ThinkingChange, ThinkingState, Sender, WorkerEvent, WorkerFactory, WorkerRequest, WorkerResponse } from "./types.ts";
 
 import { closeSurface, createSurface, nameAgent } from "./herdr.ts";
@@ -32,7 +32,7 @@ export interface HerdrWorkersOptions {
   onRequest?: (key: string, request: WorkerRequest, signal: AbortSignal) => Promise<WorkerResponse>;
 }
 
-/** A worker may only ask for these; it never supplies a chat ID of its own. */
+/** Bind inbound operations to the controller-issued sender. Only send accepts an explicit destination. */
 function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined {
   const senderId = sender?.userId;
   if (message.action === "manage" && sender?.management && typeof message.operation === "string") {
@@ -65,15 +65,10 @@ function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined 
         (userScopes !== undefined && (!Array.isArray(userScopes) || !userScopes.every(s => typeof s === "string")))) return;
     return { action: "workspace", senderId, args, userScopes };
   }
-  if (message.action === "push") {
-    return typeof message.text === "string" && message.text && Buffer.byteLength(message.text) <= MAX_PUSH_BYTES
-      ? { action: "push", text: message.text } : undefined;
-  }
-  if (message.action === "reply") {
-    if (message.deliveryId !== undefined && (!sender || message.text !== undefined)) return;
-    if (checkReply(message)) return;
-    const { text, path, name } = message;
-    return { action: "reply", text, path, name, senderId };
+  if (message.action === "send") {
+    if (checkSend(message)) return;
+    const { to, text, path, name, as } = message;
+    return { action: "send", to, text, path, name, as, senderId };
   }
   return undefined;
 }
@@ -131,7 +126,7 @@ function piCliPath(): string {
   throw new Error("Unable to locate the pi CLI bundle");
 }
 
-type HandoffAck = { state?: ThinkingState; idle?: boolean };
+type HandoffAck = { state?: ThinkingState; ready?: boolean };
 
 class PaneWorker implements ConversationWorker {
   readonly sessionFile: string;
@@ -152,8 +147,8 @@ class PaneWorker implements ConversationWorker {
   private onEvent?: (event: WorkerEvent) => void;
   // Only a controller-issued delivery can identify a sender in a shared chat.
   private readonly senders = new Map<string, Sender & { repliesStopped?: boolean }>();
-  // A reply grant survives release of the initiating turn, not the pane.
-  private readonly replies = new Map<string, Pick<Sender, "userId" | "chatId">>();
+  // Ordinary turns must not evict the sources of long-running background jobs.
+  private readonly sources = new Map<string, Pick<Sender, "userId" | "chatId">>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
   private readonly deliveries = new Map<string, { resolve: (ack: HandoffAck) => void; reject: (error: Error) => void }>();
   constructor(private options: HerdrWorkersOptions, private userId: string) {
@@ -269,8 +264,8 @@ class PaneWorker implements ConversationWorker {
     });
   }
 
-  async isIdle(): Promise<boolean> {
-    return (await this.deliver({ type: "idle" })).idle === true;
+  async readyForInput(): Promise<boolean> {
+    return (await this.deliver({ type: "readyForInput" })).ready === true;
   }
   async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void> {
     signal?.throwIfAborted();
@@ -278,14 +273,12 @@ class PaneWorker implements ConversationWorker {
     await this.deliver({ type: "prompt", text, sender });
   }
   revokeReplies(userId?: string): void {
-    for (const [token, grant] of this.replies)
-      if (!userId || grant.userId === userId) this.replies.delete(token);
-    // Revoke late defers without breaking workspace identity on queued inputs.
     for (const sender of this.senders.values())
       if (!userId || sender.userId === userId) sender.repliesStopped = true;
+    for (const [id, owner] of this.sources)
+      if (!userId || owner.userId === userId) this.sources.delete(id);
   }
   interrupt(): Promise<void> {
-    this.revokeReplies();
     return this.deliver({ type: "abort" }).then(() => {});
   }
   async thinking(change?: ThinkingChange): Promise<ThinkingState> {
@@ -293,7 +286,7 @@ class PaneWorker implements ConversationWorker {
     if (!state || !Array.isArray(state.levels) || typeof state.level !== "string") throw new Error("No thinking state from Pi");
     return state;
   }
-  private async deliver(payload: { type: "prompt" | "abort" | "thinking" | "idle"; text?: string; sender?: Sender;
+  private async deliver(payload: { type: "prompt" | "abort" | "thinking" | "readyForInput"; text?: string; sender?: Sender;
     change?: ThinkingChange }): Promise<HandoffAck> {
     if (!this.isConnected()) throw new Error("Pi worker is not connected");
     const { sender } = payload;
@@ -319,16 +312,13 @@ class PaneWorker implements ConversationWorker {
     } finally { clearTimeout(timer); this.deliveries.delete(id); }
   }
   private handle(message: any): void {
-    if (message.type === "defer") {
-      const sender = this.senders.get(message.deliveryId);
-      if (!sender || sender.repliesStopped ||
-          typeof message.id !== "string" || !/^[a-f0-9]{32}$/.test(message.id)) return;
-      this.replies.set(message.id, { userId: sender.userId, chatId: sender.chatId });
-      return;
-    }
-    if (message.type === "discard") { this.replies.delete(message.token); return; }
     if (message.type === "release") {
-      if (this.senders.delete(message.id)) {
+      const sender = this.senders.get(message.id);
+      if (sender && this.senders.delete(message.id)) {
+        if (message.background === true && !sender.repliesStopped) {
+          if (this.sources.size >= 256) this.sources.delete(this.sources.keys().next().value!);
+          this.sources.set(message.id, { userId: sender.userId, chatId: sender.chatId });
+        }
         for (const request of this.requests.values())
           if (request.deliveryId === message.id) request.controller.abort();
       }
@@ -357,28 +347,25 @@ class PaneWorker implements ConversationWorker {
     let response: WorkerResponse = { ok: false, text: "The controller does not support this request." };
     try {
       let request: WorkerRequest | undefined;
-      if (["resume", "check-return", "interrupted", "end-return"].includes(message.action)) {
-        let grant = this.replies.get(message.token);
-        if (message.action === "check-return" && message.deliveryId !== undefined) {
-          const caller = this.senders.get(message.deliveryId);
-          if (!caller || caller.repliesStopped || caller.userId !== grant?.userId || caller.chatId !== grant.chatId)
-            grant = undefined;
-        }
-        const final = message.action === "resume";
-        // Consume before I/O. A stopped or revoked grant cannot mint a successor.
-        if (final || message.action === "end-return") this.replies.delete(message.token);
-        if (grant && (!final || validReturn(message.text))) {
-          if (final && typeof message.next === "string" && /^[a-f0-9]{32}$/.test(message.next) &&
-              message.next !== message.token && !this.replies.has(message.next)) this.replies.set(message.next, grant);
-          request = { action: "entry", senderId: grant.userId, chatId: grant.chatId,
-            ...(final ? { replyText: message.text } : message.action !== "check-return" && { interrupted: true }) };
+      if (message.action === "consume") {
+        const sender = this.senders.get(message.deliveryId);
+        response = { ok: !!sender && await sender.canDeliver?.() === true && !sender.repliesStopped, text: "" };
+      } else if (message.action === "send") {
+        if (message.deliveryId !== undefined) {
+          const sender = this.senders.get(message.deliveryId);
+          const userId = sender?.userId ?? this.sources.get(message.deliveryId)?.userId;
+          if (!userId || sender?.repliesStopped) {
+            response = { ok: false, text: "The original reply route is no longer active. Nothing sent." };
+          } else {
+            request = parseRequest(message, { userId, chatId: "" });
+          }
         } else {
-          response = { ok: false, text: grant ? "Invalid or oversized deferred answer. Nothing sent."
-            : "The original reply route is no longer active. Nothing sent." };
+          request = parseRequest(message, undefined);
         }
       } else {
         const sender = this.senders.get(message.deliveryId);
-        if (!sender?.repliesStopped || message.action === "workspace") request = parseRequest(message, sender);
+        if (sender && (!sender.repliesStopped || message.action === "workspace")) request = parseRequest(message, sender);
+        else if (!sender && message.action === "entry") request = parseRequest(message, this.sources.get(message.deliveryId));
       }
       if (!request && message.action === "manage")
         response = { ok: false, text: noManagementRequest };

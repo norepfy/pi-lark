@@ -1,6 +1,6 @@
 import { type Locale } from "./i18n.ts";
 export const MAX_PROMPT_BYTES = 64_000;
-export const MAX_PUSH_BYTES = 64_000;
+export { MAX_SEND_BYTES, type SendMessage } from "./send.ts";
 
 export class CardUpdateRateLimit extends Error {
   constructor() { super("Lark rate-limited card updates."); }
@@ -29,15 +29,10 @@ export interface BotConfig {
   adminId?: string;
   groups?: string[];
   allowlist: string[];
-  pushTarget: PushTarget | null;
   defaults?: string[];
   /** Optional proof of account ownership for a tool, not a route or access grant. */
   accountBindings?: Record<string, { ownerId: string; account: string }>;
   commands: Record<string, BotCommandConfig>;
-}
-
-export function configuredPushTarget(config?: BotConfig): PushTarget | undefined {
-  if (config && config.pushTarget?.appId === config.appId) return config.pushTarget;
 }
 
 /** The tenant brand, not the server region, determines the footer label. */
@@ -84,17 +79,6 @@ export function conversationKey(message: IncomingMessage): string {
   return message.chatType === "group" ? `group:${message.chatId}` : message.userId;
 }
 
-/** Global, single, optional push destination. Absent means pushing is disabled. */
-export interface PushTarget {
-  version: 1;
-  appId: string;
-  chatId: string;
-  chatType: "p2p" | "group";
-  /** Conversation key that set it, for local diagnostics only. */
-  setBy: string;
-  setAt: string;
-}
-
 export type Endpoint = { cwd: string; appId: string; token: string; socket: string; ownerToken: string };
 
 /** Worker-initiated request over the controller IPC socket. */
@@ -112,34 +96,15 @@ export class DeliveryError extends Error {
   }
 }
 
-export interface ChatReply { text?: string; path?: string; name?: string }
-
-// A one-use return can carry a whole answer; the controller chunks it for transport.
-export function validReturn(text: unknown): text is string {
-  return typeof text === "string" && !!text.trim() && Buffer.byteLength(text) <= 256_000;
-}
-
-// One text card, optionally preceded by one file. Never truncate a reply.
-export function checkReply({ text, path, name }: ChatReply): string | undefined {
-  if (text === undefined && path === undefined) return "Provide text or a file path.";
-  if (text !== undefined && (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > 12_000))
-    return "Text must be nonempty and at most 12,000 bytes.";
-  if (path !== undefined && (typeof path !== "string" || !path.trim() || path.length > 4096))
-    return "Provide a valid file path.";
-  if (name !== undefined && (!path || typeof name !== "string" || !name.trim() || name.length > 240))
-    return "A file name requires a path and must be at most 240 characters.";
-}
-
 export type CardInput = { title: string; details?: string; choices?: string[] };
 
 export type WorkerRequest<Origin = { senderId: string; chatId?: string }> =
   | ({ action: "manage"; operation: string; targets?: string[]; management?: IncomingMessage } & Origin)
   | ({ action: "command"; name: string; input?: string } & Origin)
   | ({ action: "card"; card: CardInput } & Origin)
-  | ({ action: "entry"; replyText?: string; interrupted?: boolean } & Origin)
+  | ({ action: "entry" } & Origin)
   | ({ action: "workspace" } & WorkspaceCommand & Origin)
-  | { action: "push"; text: string }
-  | ({ action: "reply" } & ChatReply & Partial<Origin>);
+  | ({ action: "send"; to: string; text?: string; path?: string; name?: string; as?: "image" | "file" } & Partial<Origin>);
 export interface WorkerResponse { ok: boolean; text: string }
 
 /** Chat output only. `done` ends a reply bubble, not an input delivery or background task. */
@@ -150,6 +115,8 @@ export type WorkerEvent =
   | { type: "done"; text: string; error?: boolean };
 
 export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType"> & {
+  /** Controller-side check at the last revocable boundary, never sent over IPC. */
+  canDeliver?: () => Promise<boolean>;
   /** Opaque prefix for referencing this turn's verified mentions later. */
   mentionPrefix?: string;
   /** Controller-only evidence for a single proposal, never supplied by the worker. */
@@ -159,7 +126,7 @@ export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType"> & {
 export interface ConversationWorker {
   isConnected?(): boolean;
   /** Check readiness without handing Pi a still-revocable input. */
-  isIdle?(): Promise<boolean>;
+  readyForInput?(): Promise<boolean>;
   /** Resolves on Pi handoff, not completion. The sink receives chat-wide output until replaced/closed. */
   run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void>;
   /** Abort the current Pi operation without opening a new pane. */
@@ -211,7 +178,9 @@ export interface BotTransport {
   send(chatId: string, text: string, replyTo?: string, beforeSend?: BeforeSend): Promise<string>;
   startStream(chatId: string, text: string): Promise<ReplyStream>;
   /** Upload and deliver a local project file as a Feishu/Lark file message. */
-  sendFile?(chatId: string, path: string, name?: string, beforeSend?: BeforeSend): Promise<string>;
+  sendFile?(to: string, path: string, name?: string, beforeSend?: BeforeSend): Promise<string>;
+  /** Upload and deliver a local project image as a native Feishu/Lark image message. */
+  sendImage?(to: string, path: string, beforeSend?: BeforeSend): Promise<string>;
   /** Resolve quoted resources only after sender authorization succeeds. */
   prepareMessage?(message: IncomingMessage, signal?: AbortSignal): Promise<IncomingMessage>;
   sendCard?(chatId: string, card: object, replyTo?: string): Promise<string>;

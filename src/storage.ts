@@ -1,11 +1,12 @@
 import { UiError } from "./i18n.ts";
-import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { constants, lstatSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { BotConfig, Endpoint, PushTarget } from "./types.ts";
+import type { BotConfig, Endpoint } from "./types.ts";
 import { validateCommands, validateDefaults } from "./commands.ts";
 
 export function isMissing(error: unknown): boolean {
@@ -86,14 +87,13 @@ export function validateConfig(value: unknown): BotConfig {
     Object.entries(bindings).some(([name, item]) => !/^[\w.-]{1,128}$/.test(name) ||
       !isUserOpenId(item?.ownerId) || typeof item.account !== "string" || !/^[\w.-]{1,128}$/.test(item.account) ||
       Object.keys(item).some(key => key !== "ownerId" && key !== "account")))) throw new UiError(t => t.badConfig);
-  const pushTarget = c.pushTarget === null ? null : validatePushTarget(c.pushTarget);
   return {
     version: 2, ...credentials,
     ...(c.locale === "en" || c.locale === "zh" ? { locale: c.locale } : {}),
     ...(c.domain === "feishu" || c.domain === "lark" ? { domain: c.domain } : {}),
     ...(adminId ? { adminId } : {}),
     ...(c.groups ? { groups: [...new Set(c.groups as string[])].sort() } : {}),
-    allowlist: [...new Set(c.allowlist as string[])].filter((id) => id !== adminId).sort(), pushTarget,
+    allowlist: [...new Set(c.allowlist as string[])].filter((id) => id !== adminId).sort(),
     ...(c.defaults === undefined ? {} : { defaults: validateDefaults(c.defaults) }),
     ...(bindings && { accountBindings: bindings as BotConfig["accountBindings"] }),
     commands: validateCommands(c.commands),
@@ -133,19 +133,6 @@ export async function readConfigSnapshot(stateDir: string, repairPermissions = t
   throw new Error("Configuration kept changing. Could not read a consistent snapshot.");
 }
 
-function validatePushTarget(value: unknown): PushTarget {
-  const target = value as Partial<PushTarget> | null;
-  if (!target || typeof target !== "object" || Array.isArray(target) || target.version !== 1 ||
-    typeof target.appId !== "string" || !target.appId ||
-    typeof target.chatId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(target.chatId) ||
-    (target.chatType !== "p2p" && target.chatType !== "group")) {
-    throw new UiError(t => t.badTarget);
-  }
-  return { version: 1, appId: target.appId, chatId: target.chatId, chatType: target.chatType,
-    setBy: typeof target.setBy === "string" ? target.setBy : "",
-    setAt: typeof target.setAt === "string" ? target.setAt : "" };
-}
-
 export const STATE_DIR_NAME = "lark";
 
 async function ensureIgnore(parent: string): Promise<void> {
@@ -176,72 +163,34 @@ export async function prepareState(cwd: string, configDirName: string): Promise<
   return dir;
 }
 
-const stateLocks = new Map<string, Promise<void>>();
-
-async function processAlive(pid: number): Promise<boolean> {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
-}
-
-async function readLockOwner(dir: string): Promise<{ pid: number; token: string } | undefined> {
+// Never unlink a mutex: every contender must lock the same inode. No data is
+// stored in it. SQLite releases the reservation even on process death.
+function reserve(path: string): DatabaseSync | undefined {
+  const existing = lstatSync(path, { throwIfNoEntry: false });
+  if (existing && (!existing.isFile() || existing.nlink !== 1 || existing.uid !== process.getuid?.()))
+    throw new Error("Unsafe Lark mutex.");
+  const db = new DatabaseSync(path);
   try {
-    const [pid, token] = (await readFile(join(dir, "owner"), "utf8")).split(" ");
-    if (!Number.isSafeInteger(Number(pid)) || Number(pid) <= 0 || !token) return undefined;
-    return { pid: Number(pid), token: token.trim() };
-  } catch { return undefined; }
+    db.exec("BEGIN IMMEDIATE");
+    return db;
+  } catch (error) {
+    db.close();
+    if ((error as { errcode?: number }).errcode === 5) return undefined;
+    throw error;
+  }
 }
 
-async function lockIsStale(dir: string): Promise<boolean> {
-  try {
-    const stat = await lstat(dir);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return true;
-    const owner = await readLockOwner(dir);
-    if (owner) return !await processAlive(owner.pid);
-    return Date.now() - stat.mtimeMs > 30_000;
-  } catch (error) { if (isMissing(error)) return false; throw error; }
-}
-
-/** Serialize config read-modify-write in-process and across processes with a small lock directory. */
 async function withConfigLock<T>(stateDir: string, fn: () => Promise<T>): Promise<T> {
-  const previous = stateLocks.get(stateDir) ?? Promise.resolve();
-  let releaseInProcess!: () => void;
-  const current = new Promise<void>((resolve) => { releaseInProcess = resolve; });
-  const tail = previous.then(() => current);
-  stateLocks.set(stateDir, tail);
-  await previous;
-  const dir = join(stateDir, ".config.lock"), reap = `${dir}.reap`, token = randomUUID();
-  const owner = `${process.pid} ${token}`;
+  await checkStateDirs(stateDir);
   const deadline = Date.now() + 10_000;
-  let held = false;
-  try {
-    await checkStateDirs(stateDir);
-    await privateDir(stateDir);
-    while (!held) {
-      try {
-        await mkdir(dir, { mode: 0o700 });
-        await writeFile(join(dir, "owner"), owner, { mode: 0o600 });
-        held = true;
-        break;
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-      if (await lockIsStale(dir)) {
-        try {
-          await mkdir(reap, { mode: 0o700 });
-          try {
-            if (await lockIsStale(dir)) await rm(dir, { recursive: true, force: true });
-          } finally { await rm(reap, { recursive: true, force: true }); }
-          continue;
-        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-      }
-      if (Date.now() > deadline) throw new UiError(t => t.configBusy);
-      await sleep(5 + Math.floor(Math.random() * 15));
+  for (;;) {
+    const db = reserve(join(stateDir, "config.mutex"));
+    if (db) {
+      try { return await fn(); }
+      finally { db.close(); }
     }
-    return await fn();
-  } finally {
-    if (held) {
-      try { if ((await readLockOwner(dir))?.token === token) await rm(dir, { recursive: true, force: true }); } catch { /* ignore */ }
-    }
-    releaseInProcess();
-    if (stateLocks.get(stateDir) === tail) stateLocks.delete(stateDir);
+    if (Date.now() >= deadline) throw new UiError(t => t.configBusy);
+    await sleep(10);
   }
 }
 
@@ -279,7 +228,7 @@ export async function saveCredentials(stateDir: string, credentials: Pick<BotCon
       locale: existing?.locale, domain: credentials.domain ?? sameApp?.domain,
       adminId: sameApp?.adminId ?? adminId, groups: sameApp?.groups,
       allowlist: sameApp?.allowlist ?? [], accountBindings: sameApp?.accountBindings,
-      pushTarget: sameApp?.pushTarget ?? null, defaults: existing?.defaults, commands: existing?.commands ?? {},
+      defaults: existing?.defaults, commands: existing?.commands ?? {},
     });
     await ensureIgnore(dirname(stateDir));
     await writePrivateJson(join(stateDir, "config.json"), next);
@@ -343,28 +292,21 @@ export async function inspectLock(stateDir: string): Promise<{ state: "none" | "
 
 export class ControllerBusy extends UiError {}
 
-/** Atomically claim the project; recover only a provably dead owner under a recovery mutex. */
+/** The reservation is exclusive; the identity record is for status and endpoint ownership. */
 export async function acquireLock(stateDir: string): Promise<(() => Promise<void>) & { token: string }> {
   const path = join(stateDir, "controller.lock");
   const token = randomUUID();
-  const claim = async () => {
-    const handle = await open(path, "wx", 0o600);
-    try { await handle.writeFile(JSON.stringify({ pid: process.pid, token })); }
-    finally { await handle.close(); }
-  };
-  try { await claim(); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    if ((await inspectLock(stateDir)).state !== "stale") throw new ControllerBusy(t => t.controllerBusy);
-    const mutex = join(stateDir, "controller.recovery");
-    try { await mkdir(mutex, { mode: 0o700 }); }
-    catch { throw new ControllerBusy(t => t.recovering); }
-    try {
+  await checkStateDirs(stateDir);
+  const db = reserve(join(stateDir, "controller.mutex"));
+  if (!db) throw new ControllerBusy(t => t.controllerBusy);
+  try {
+    const { state } = await inspectLock(stateDir);
+    if (state === "running" || state === "invalid") throw new ControllerBusy(t => t.controllerBusy);
+    if (state === "stale") {
       const before = await lstat(path);
       if (!before.isFile() || before.isSymbolicLink() || before.uid !== process.getuid?.() ||
         (before.mode & 0o777) !== 0o600) throw new Error("Unsafe controller lock file. Inspect it manually.");
       const record = await readPrivateJson(path, false) as Lock;
-      if ((await inspectLock(stateDir)).state !== "stale") throw new Error("Controller owner changed during recovery. Check again.");
       const after = await lstat(path);
       if (before.ino !== after.ino || before.dev !== after.dev) throw new Error("Controller lock file changed during recovery. Check again.");
       const endpointPath = join(stateDir, "push-endpoint.json");
@@ -376,14 +318,17 @@ export async function acquireLock(stateDir: string): Promise<(() => Promise<void
         if (endpoint.ownerToken !== record.token) throw new Error("Could not verify controller endpoint ownership. Inspect it manually.");
         await unlink(endpointPath);
       } catch (e) { if (!isMissing(e)) throw e; }
-      await unlink(path);
-      await claim();
-    } finally { await rmdir(mutex); }
-  }
+    }
+    await writePrivateJson(path, { pid: process.pid, token });
+  } catch (error) { db.close(); throw error; }
+  let released = false;
   return Object.assign(async () => {
+    if (released) return;
+    released = true;
     try {
       const record = await readPrivateJson(path, false) as Lock;
       if (record.token === token) await unlink(path);
     } catch (error) { if (!isMissing(error)) throw error; }
+    finally { db.close(); }
   }, { token });
 }

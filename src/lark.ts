@@ -1,13 +1,12 @@
 import { ui, UiError } from "./i18n.ts";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, constants } from "node:fs";
+import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { PermissionPolicyError } from "./registration.ts";
-import { STATE_DIR_NAME } from "./storage.ts";
 import { CardUpdateRateLimit, DeliveryError, type BeforeSend, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage } from "./types.ts";
 import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.ts";
 
@@ -34,16 +33,6 @@ const RETRYABLE_CODES = new Set([90002, 90013, 99991400, 99991663]);
 const silentLogger = Object.freeze({
   fatal() {}, error() {}, warn() {}, info() {}, debug() {}, trace() {},
 });
-const debugEnabled = process.env.PI_LARK_DEBUG === "1";
-
-function debugLog(event: string, value: unknown): void {
-  if (!debugEnabled) return;
-  let line = `[pi-lark debug] ${event}`;
-  try { line += ` ${JSON.stringify(value)}`; } catch { /* keep the event name */ }
-  try { console.error(line); } catch { /* diagnostics must not affect delivery */ }
-  try { appendFileSync(resolve(process.cwd(), ".pi", STATE_DIR_NAME, "debug.log"), `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); }
-  catch { /* the workspace may not have a writable state directory */ }
-}
 
 type PendingStart = { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
 
@@ -90,7 +79,9 @@ export class LarkTransport implements BotTransport {
         if (typeof message_id === "string" && message_id.trim() && typeof chat_id === "string" && chat_id.trim())
           this.onRecall?.(message_id, chat_id);
       },
-      "card.action.trigger": (event) => this.cardAction(event),
+      // The SDK sends the WS acknowledgement when this handler returns.
+      // Do not put a queued command, pane query or REST update on that path.
+      "card.action.trigger": (event) => { void this.cardAction(event); },
     });
     this.ws = new sdk.WSClient({
       ...common,
@@ -167,7 +158,6 @@ export class LarkTransport implements BotTransport {
       data: { type: "card_json", data: JSON.stringify(body) },
     }), { kind: "card-create" }).catch(error => {
       if (error instanceof PermissionPolicyError) throw error;
-      debugLog("cardkit-create-failed", {});
       return undefined;
     });
     if (!created) {
@@ -178,7 +168,6 @@ export class LarkTransport implements BotTransport {
     const card_id = created.data?.card_id;
     if (typeof card_id !== "string" || !card_id) throw this.failure();
     const messageId = await this.sendCard(chatId, { type: "card", data: { card_id } });
-    debugLog("stream-start", { messageId, card_id });
 
     // Sequence is per card. Transport retries must reuse both sequence and UUID.
     let sequence = 0, enabledAt = Date.now();
@@ -207,7 +196,6 @@ export class LarkTransport implements BotTransport {
       recall: () => this.recall(messageId),
       close: async () => {
         await setStreaming(false);
-        debugLog("stream-closed", { messageId, card_id, sequence });
       },
     };
   }
@@ -218,7 +206,7 @@ export class LarkTransport implements BotTransport {
 
   async update(messageId: string, text: string): Promise<void> { await this.updateCard(messageId, card(text)); }
 
-  private async uploadFile(inputPath: string, displayName?: string, beforeSend?: BeforeSend): Promise<string> {
+  private async readLocalFile(inputPath: string, maxBytes: number): Promise<{ path: string; bytes: Buffer }> {
     const root = await realpath(this.projectDir);
     // The user decides which readable local file to share. Relative paths are
     // resolved from the workspace; absolute paths are accepted as-is.
@@ -230,7 +218,7 @@ export class LarkTransport implements BotTransport {
       const info = await handle.stat();
       if (!info.isFile()) throw new DeliveryError("Not a regular file.");
       if (!info.size) throw new DeliveryError("File is empty.");
-      if (info.size > 30 * 1024 * 1024) throw new DeliveryError("File exceeds 30 MB.");
+      if (info.size > maxBytes) throw new DeliveryError(`File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB.`);
       bytes = Buffer.alloc(info.size);
       let offset = 0;
       while (offset < info.size) {
@@ -239,6 +227,11 @@ export class LarkTransport implements BotTransport {
         offset += bytesRead;
       }
     } finally { await handle.close(); }
+    return { path, bytes };
+  }
+
+  private async uploadFile(inputPath: string, displayName?: string, beforeSend?: BeforeSend): Promise<string> {
+    const { path, bytes } = await this.readLocalFile(inputPath, 30 * 1024 * 1024);
     const fileName = safeFilename(displayName || basename(path));
     const extension = fileName.toLowerCase().split(".").pop() ?? "";
     const fileType = ({ pdf: "pdf", doc: "doc", docx: "doc", xls: "xls", xlsx: "xls", ppt: "ppt", pptx: "ppt", mp4: "mp4", opus: "opus" } as Record<string, string>)[extension] ?? "stream";
@@ -251,20 +244,34 @@ export class LarkTransport implements BotTransport {
     return fileKey;
   }
 
-  async sendFile(chatId: string, inputPath: string, displayName?: string, beforeSend?: BeforeSend): Promise<string> {
-    // Even if the upload timed out, no message has been sent to the chat yet.
-    const fileKey = await this.uploadFile(inputPath, displayName, beforeSend).catch(error => {
-      if (error?.code === "ENOENT") throw new DeliveryError("File not found.");
-      if (error?.code === "EACCES" || error?.code === "EPERM") throw new DeliveryError("File access denied.");
+  private async uploadImage(inputPath: string, beforeSend?: BeforeSend): Promise<string> {
+    const { bytes } = await this.readLocalFile(inputPath, 10 * 1024 * 1024);
+    const uploaded = await this.request(async () => {
+      const result = await this.client.im.v1.image.create({ data: { image_type: "message", image: bytes } });
+      return result?.image_key ? { code: 0, data: result } : result;
+    }, { beforeSend });
+    const imageKey = uploaded?.data?.image_key;
+    if (typeof imageKey !== "string" || !imageKey) throw new DeliveryError("Lark returned no image key.");
+    return imageKey;
+  }
+
+  sendFile(to: string, path: string, name?: string, beforeSend?: BeforeSend) {
+    return this.sendMedia(to, "file", this.uploadFile(path, name, beforeSend), beforeSend);
+  }
+
+  sendImage(to: string, path: string, beforeSend?: BeforeSend) {
+    return this.sendMedia(to, "image", this.uploadImage(path, beforeSend), beforeSend);
+  }
+
+  private async sendMedia(to: string, kind: "file" | "image", upload: Promise<string>, beforeSend?: BeforeSend) {
+    // A failed upload never constitutes an uncertain chat delivery.
+    const key = await upload.catch(error => {
+      if (error?.code === "ENOENT") throw new DeliveryError(kind === "file" ? "File not found." : "Image not found.");
+      if (error?.code === "EACCES" || error?.code === "EPERM")
+        throw new DeliveryError(kind === "file" ? "File access denied." : "Image access denied.");
       throw new DeliveryError("Upload failed. " + (error instanceof DeliveryError ? error.message : "Check file access."));
     });
-    const data = { msg_type: "file", content: JSON.stringify({ file_key: fileKey }), uuid: randomUUID() };
-    const response = await this.request(() => this.client.im.v1.message.create({
-      data: { ...data, receive_id: chatId }, params: { receive_id_type: "chat_id" },
-    }), { beforeSend });
-    const id = response?.data?.message_id;
-    if (typeof id !== "string" || !id) throw new DeliveryError("Lark returned no message ID.", true);
-    return id;
+    return this.sendMessage(to, kind, { [kind + "_key"]: key }, undefined, beforeSend);
   }
 
   /** Resolve direct and quoted resources after authorization; one failed resource never drops the text request. */
@@ -346,12 +353,16 @@ export class LarkTransport implements BotTransport {
     return { ...base, attachments };
   }
 
-  async sendCard(chatId: string, value: object, replyTo?: string, beforeSend?: BeforeSend): Promise<string> {
+  sendCard(chatId: string, value: object, replyTo?: string, beforeSend?: BeforeSend) {
+    return this.sendMessage(chatId, "interactive", value, replyTo, beforeSend);
+  }
+
+  private async sendMessage(chatId: string, msg_type: "interactive" | "file" | "image", value: object, replyTo?: string, beforeSend?: BeforeSend) {
     // Lark uses uuid for idempotency. Keep it stable across retries of this one send.
-    const data = { msg_type: "interactive", content: JSON.stringify(value), uuid: randomUUID() };
+    const data = { msg_type, content: JSON.stringify(value), uuid: randomUUID() };
     const response = replyTo
       ? await this.request(() => this.client.im.v1.message.reply({ data, path: { message_id: replyTo } }), { beforeSend })
-      : await this.request(() => this.client.im.v1.message.create({ data: { ...data, receive_id: chatId }, params: { receive_id_type: "chat_id" } }), { beforeSend });
+      : await this.request(() => this.client.im.v1.message.create({ data: { ...data, receive_id: chatId }, params: { receive_id_type: chatId.startsWith("ou_") ? "open_id" : "chat_id" } }), { beforeSend });
     const messageId = response?.data?.message_id;
     if (typeof messageId !== "string" || !messageId) throw new DeliveryError("Lark returned no message ID.", true);
     return messageId;
@@ -429,10 +440,6 @@ export class LarkTransport implements BotTransport {
     if (typeof message?.message_id !== "string" || typeof message?.chat_id !== "string") return undefined;
     const userId = event.sender.sender_id?.open_id;
     if (typeof userId !== "string" || !userId) return undefined;
-    debugLog("incoming", {
-      messageId: message.message_id, chatId: message.chat_id, chatType: message.chat_type,
-      messageType: message.message_type, parentId: message.parent_id, content: message.content,
-    });
     const group = message.chat_type === "group";
 
     // Decide whether the message is addressed to this bot before judging its
@@ -470,13 +477,10 @@ export class LarkTransport implements BotTransport {
         return this.dispatch(message, userId, "", { resources });
       }
       parsed = message.message_type === "post" ? parsePost(content) : parseText(content);
-    } catch (error) {
+    } catch {
       // Parsing must never turn a received event into a silent drop.
-      debugLog("parse-error", { messageId: message.message_id, messageType: message.message_type,
-        error: error instanceof Error ? error.message : String(error) });
       return deliver("(message content could not be parsed)", "content");
     }
-    debugLog("parsed", { messageId: message.message_id, text: parsed.text, resources: parsed.resources });
     const text = stripBot(parsed.text);
     if (!text && !parsed.resources.length) {
       // An addressed post was received, but its payload shape is unsupported.
@@ -555,7 +559,7 @@ export class LarkTransport implements BotTransport {
       }
       if (response?.code === 0) return response;
       if (denied(response?.code)) return undefined;
-      if (limited(response?.code)) throw new CardUpdateRateLimit(); // scheduler backs off; HTTP layer logged the response
+      if (limited(response?.code)) throw new CardUpdateRateLimit(); // scheduler backs off
       // Generated SDK methods may swallow an HTTP exception and return undefined.
       // Treat that as a transport failure rather than a non-retryable business code.
       if ((response != null && !RETRYABLE_CODES.has(response.code)) || attempt === attempts - 1)
@@ -574,7 +578,6 @@ export class LarkTransport implements BotTransport {
       : Number.isInteger(http?.status) ? `Lark HTTP ${http.status}.`
       : ["ETIMEDOUT", "ECONNABORTED"].includes((cause as any)?.code) ? "Lark request timed out."
       : "No valid response from Lark.";
-    debugLog("api-failure", { response, status: http?.status, responseData: http?.data });
     if (this._state !== "starting") this.report(message);
     return new DeliveryError(message, unanswered || !rejected);
   }
@@ -595,26 +598,21 @@ function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string,
     const maximum = typeof value.url === "string" && value.url.endsWith("/im/v1/files") && value.method === "POST" ? 60_000 : API_TIMEOUT_MS;
     return { ...value, timeout: Math.min(Number(value.timeout) || maximum, maximum) };
   };
-  const invoke = async (method: (...args: any[]) => any, args: unknown[], request: Record<string, unknown>) => {
+  const checkTokenPolicy = (code: unknown, httpMethod: unknown, url: unknown) => {
+    if (code !== 21001 || httpMethod !== "POST" || url !== `${domain}/open-apis/auth/v3/tenant_access_token/internal`) return;
+    const policyError = startupPolicyError();
+    if (policyError) throw policyError;
+  };
+  const invoke = async (method: (...args: any[]) => any, args: unknown[], httpMethod: unknown, url: unknown) => {
     // The SDK resolves business errors on 2xx but rejects HTTP errors with an Axios response.
-    const checkTokenPolicy = (code: unknown) => {
-      if (code !== 21001 || request.method !== "POST" || request.url !== `${domain}/open-apis/auth/v3/tenant_access_token/internal`) return;
-      const policyError = startupPolicyError();
-      if (policyError) throw policyError;
-    };
     let response;
     try {
       response = await method.apply(http, args);
     } catch (error) {
-      const failure = error as any;
-      checkTokenPolicy(failure?.response?.data?.code);
-      // The opt-in local diagnostics retain response details, never the SDK request config.
-      debugLog("api-http-failure", { ...request, status: failure?.response?.status,
-        headers: failure?.response?.headers, response: failure?.response?.data });
+      checkTokenPolicy((error as any)?.response?.data?.code, httpMethod, url);
       throw error;
     }
-    checkTokenPolicy(response?.code);
-    if (response?.code != null && response.code !== 0) debugLog("api-http-failure", { ...request, response });
+    checkTokenPolicy(response?.code, httpMethod, url);
     return response;
   };
   // Tenant token exchange calls HttpInstance.post(), whereas generated OpenAPI
@@ -624,7 +622,7 @@ function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string,
       const method = Reflect.get(target, key, receiver);
       if (typeof method !== "function") return method;
       if (key === "request") return async (value: Record<string, unknown>) => {
-        const request = (url: unknown) => invoke(method, [options({ ...value, url })], { method: value.method, url });
+        const request = (url: unknown) => invoke(method, [options({ ...value, url })], value.method, url);
         if (value.url !== primaryEndpoint) return request(value.url);
         const result = await request(wsEndpoint);
         // Retry only an explicit region mismatch, never auth/network errors or ordinary API calls.
@@ -634,10 +632,13 @@ function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string,
         return fallback;
       };
       if (key === "get" || key === "delete" || key === "head" || key === "options") {
-        return (url: string, value?: Record<string, unknown>) => invoke(method, [url, options(value)], { method: key.toUpperCase(), url });
+        return (url: string, value?: Record<string, unknown>) => method.call(http, url, options(value));
       }
-      if (key === "post" || key === "put" || key === "patch") {
-        return (url: string, data?: unknown, value?: Record<string, unknown>) => invoke(method, [url, data, options(value)], { method: key.toUpperCase(), url });
+      if (key === "post") {
+        return (url: string, data?: unknown, value?: Record<string, unknown>) => invoke(method, [url, data, options(value)], "POST", url);
+      }
+      if (key === "put" || key === "patch") {
+        return (url: string, data?: unknown, value?: Record<string, unknown>) => method.call(http, url, data, options(value));
       }
       return method.bind(target);
     },

@@ -1,19 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { chmod, mkdtemp, rm } from "node:fs/promises";
-import { createConnection, createServer } from "node:net";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { inspectLock, isMissing, readPrivateJson, writePrivateJson } from "./storage.ts";
-import { MAX_PUSH_BYTES, type Endpoint, type WorkerResponse } from "./types.ts";
+import { isMissing, readPrivateJson, writePrivateJson } from "./storage.ts";
+import type { Endpoint, WorkerResponse } from "./types.ts";
 
-// A byte such as NUL may need six bytes in JSON. Bound the frame separately
-// from the decoded text and leave space for the path and envelope.
-const MAX_FRAME_BYTES = 6 * MAX_PUSH_BYTES + 32 * 1024;
+const MAX_FRAME_BYTES = 16 * 1024;
 const failure = (text: string): WorkerResponse => ({ ok: false, text });
 
-/** One outbound-only endpoint, owned by the process holding controller.lock. */
-export async function servePush(stateDir: string, cwd: string, appId: string, ownerToken: string,
-  push: (text: string) => Promise<WorkerResponse>): Promise<() => Promise<void>> {
+/** Ownership-check endpoint, owned by the process holding controller.lock. */
+export async function servePush(stateDir: string, cwd: string, appId: string, ownerToken: string): Promise<() => Promise<void>> {
   const directory = await mkdtemp(join(tmpdir(), "pi-lark-push-"));
   await chmod(directory, 0o700);
   const endpoint: Endpoint = { cwd, appId, ownerToken, token: randomBytes(32).toString("hex"), socket: join(directory, "push.sock") };
@@ -29,18 +26,13 @@ export async function servePush(stateDir: string, cwd: string, appId: string, ow
       const end = input.indexOf("\n");
       if (end < 0) return;
       handled = true;
-      void (async () => {
-        let request: { token?: unknown; cwd?: unknown; appId?: unknown; text?: unknown };
-        try { request = JSON.parse(input.slice(0, end)); }
-        catch { socket.end(JSON.stringify(failure("Invalid push request.")) + "\n"); return; }
-        const authorized = request.token === endpoint.token && request.cwd === cwd && request.appId === appId;
-        const response = authorized && (request as { type?: unknown }).type === "ping"
-          ? { ok: true, type: "status", cwd, appId, socket: endpoint.socket, ownerToken }
-          : authorized && typeof request.text === "string" && Buffer.byteLength(request.text) <= MAX_PUSH_BYTES
-            ? await push(request.text).catch(() => failure("Lark push failed. Check the connection and permissions."))
-            : failure("Unauthorized push request.");
+      try {
+        const request = JSON.parse(input.slice(0, end));
+        const valid = request?.type === "ping" && request.token === endpoint.token && request.cwd === cwd && request.appId === appId;
+        const response = valid ? { ok: true, type: "status", cwd, appId, socket: endpoint.socket, ownerToken }
+          : failure("Unsupported request.");
         socket.end(JSON.stringify(response) + "\n");
-      })();
+      } catch { socket.end(JSON.stringify(failure("Invalid status request.")) + "\n"); }
     });
   });
   try {
@@ -65,32 +57,4 @@ export async function servePush(stateDir: string, cwd: string, appId: string, ow
       finally { await rm(directory, { recursive: true, force: true }); }
     }
   };
-}
-
-export async function pushViaOwner(stateDir: string, cwd: string, appId: string, text: string): Promise<WorkerResponse> {
-  if (Buffer.byteLength(text) > MAX_PUSH_BYTES) return failure("Push message too long. Shorten it and try again.");
-  if ((await inspectLock(stateDir)).state !== "running") return failure("The Lark bot is not listening for this project.");
-  let endpoint: Endpoint;
-  try { endpoint = await readPrivateJson(join(stateDir, "push-endpoint.json")) as Endpoint; }
-  catch (error) { if (isMissing(error)) return failure("The Lark bot is not listening for this project."); throw error; }
-  if (endpoint.cwd !== cwd || endpoint.appId !== appId || typeof endpoint.token !== "string" ||
-    !/^[a-f0-9]{64}$/.test(endpoint.token) || typeof endpoint.socket !== "string") return failure("Lark push endpoint does not match this project or bot.");
-  return new Promise((resolve) => {
-    const socket = createConnection(endpoint.socket); let response = "", done = false;
-    const finish = (value: WorkerResponse) => { if (done) return; done = true; socket.destroy(); resolve(value); };
-    socket.setEncoding("utf8"); socket.setTimeout(45_000, () => finish(failure("Push timed out. Delivery unknown. Check chat before retrying.")));
-    socket.on("error", () => finish(failure("Cannot connect to the Lark listener. Check that the bot is listening.")));
-    socket.on("close", () => finish(failure("Listener disconnected. Delivery unknown. Check chat before retrying.")));
-    socket.on("connect", () => socket.write(JSON.stringify({ token: endpoint.token, cwd, appId, text }) + "\n"));
-    socket.on("data", (chunk: string) => {
-      response += chunk;
-      if (Buffer.byteLength(response) > 4096) { finish(failure("Invalid Lark push response.")); return; }
-      const end = response.indexOf("\n");
-      if (end < 0) return;
-      try {
-        const value = JSON.parse(response.slice(0, end)) as WorkerResponse;
-        finish(typeof value.ok === "boolean" && typeof value.text === "string" ? value : failure("Invalid Lark push response."));
-      } catch { finish(failure("Invalid Lark push response.")); }
-    });
-  });
 }

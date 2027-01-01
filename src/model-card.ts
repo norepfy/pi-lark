@@ -7,7 +7,13 @@ export function parseModelCardAction(value: unknown): ModelCardAction | undefine
   if (!value || typeof value !== "object") return;
   const action = value as Record<string, unknown>;
   if (action.action === "providers") return { action: "providers" };
-  if (action.action === "models" && typeof action.provider === "string" && Number.isSafeInteger(action.page) && Number(action.page) >= 0) return { action: "models", provider: action.provider, page: Number(action.page) };
+  if (action.action === "models" && typeof action.provider === "string" && action.provider) {
+    // Callback fields may be strings. Accept only canonical non-negative page numbers.
+    const raw = action.page;
+    const page = typeof raw === "string" ? Number(raw) : raw;
+    if (typeof page === "number" && Number.isSafeInteger(page) && page >= 0 && (raw === page || raw === String(page)))
+      return { action: "models", provider: action.provider, page };
+  }
   if (action.action === "set_model" && typeof action.key === "string") return { action: "set_model", key: action.key };
 }
 

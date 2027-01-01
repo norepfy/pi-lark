@@ -77,7 +77,7 @@ function primaryAgenda(args: string[]): boolean {
     if (args[i] === "--calendar-id") calendar = args[++i] ?? "";
     else if (args[i].startsWith("--calendar-id=")) calendar = args[i].slice("--calendar-id=".length);
   }
-  return !calendar.trim() || calendar.trim() === "primary";
+  return !calendar.trim() || calendar.trim().toLowerCase() === "primary";
 }
 
 async function execute(file: string, args: string[], config: BotConfig, token: string | undefined, user: boolean,
@@ -143,32 +143,33 @@ export class Workspace {
     check: () => Promise<void>, signal: AbortSignal,
   ): Promise<WorkerResponse> {
     try {
+      await check();
       const args = [...input];
       const discovery = ["skills", "schema", "--help"].includes(args[0]) || args.includes("--help") || args.includes("-h");
       if (args.some(arg => /^--as(=|$)/.test(arg)))
         throw new WorkspaceError("Remove --as. For personal data in a DM, use schema (e.g. calendar.events.instance_view) to request minimal permissions via userScopes.");
       if (!domains.has(args[0]) || args.some(arg => /^--profile(=|$)/.test(arg) || arg.includes("\0")))
         throw new WorkspaceError("Only workspace commands, --help, schema and skills are supported. Omit --profile.");
-      const userScopes = explicitScopes ?? (!discovery && primaryAgenda(args) ? ["calendar:calendar.event:read"] : undefined);
-      const user = userScopes !== undefined;
+      const user = explicitScopes !== undefined;
       if (user && key.startsWith("group:")) throw new WorkspaceError("Personal identity requires an authorized DM. Message the bot privately.");
       if (explicitScopes && (!explicitScopes.length || explicitScopes.length > 12 || !explicitScopes.every(validScope)))
         throw new WorkspaceError("Use schema to find the minimum userScopes required for this task.");
-      await check();
+      if (!discovery && !user && primaryAgenda(args))
+        throw new WorkspaceError("Default/primary calendar +agenda requires explicit personal userScopes in an authorized DM (use schema to find the minimum calendar read scope, or pass a shared --calendar-id for bot access).");
       const file = await (installing ??= installCli().finally(() => { installing = undefined; }))
         .catch(() => { throw new WorkspaceError("Could not prepare the official lark-cli. Check npm and network access, then retry."); });
       await check();
       if (discovery) return { ok: true, text: await execute(file, args, config, undefined, false, signal, this.downloads) };
       let token;
-      if (user) {
+      if (explicitScopes !== undefined) {
         // Match the requested set, not incidental scopes the server adds to the token.
-        const requested = [...new Set(userScopes)].sort().join(" ");
+        const requested = [...new Set(explicitScopes)].sort().join(" ");
         let grant: UserGrant | undefined = this.grants.get(key)?.get(requested);
         if (!grant || grant.expiresAt <= Date.now()) {
           if (this.authorizing.has(key)) throw new WorkspaceError("Authorization already in progress in this DM. Try again later.");
           this.authorizing.add(key);
           try {
-            grant = await authorizeUser(config, key, userScopes, async message => {
+            grant = await authorizeUser(config, key, explicitScopes, async message => {
               await check();
               await transport.send(chat, message);
             }, signal);
