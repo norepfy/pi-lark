@@ -30,17 +30,22 @@ export function thinkingCard(text: string, levels: readonly string[] = [], curre
 
 export function modelPickerCard(models: readonly ModelSpec[], current?: ModelSpec, provider?: string, page = 0, locale?: Locale): object {
   const t = ui(locale);
-  const keys = [...models].map((model) => `${model.provider}/${model.id}`).sort();
   const currentKey = current && `${current.provider}/${current.id}`;
   const elements: object[] = [{ tag: "markdown", content: t.currentModel(`**${currentKey ?? t.notSet}**`) }];
   if (!provider) {
+    const keys = models.map((model) => `${model.provider}/${model.id}`).sort();
     const providers = [...new Set(keys.map((key) => key.split("/", 1)[0]!))];
     elements.push(...providers.map((name) => button(name, { action: "models", provider: name, page: 0 }, currentKey?.startsWith(`${name}/`))));
   } else {
-    const choices = keys.filter((key) => key.startsWith(`${provider}/`));
+    const order = new Intl.Collator("en", { numeric: true });
+    const choices = models.filter(model => model.provider === provider).map(model => model.id)
+      .sort((a, b) => order.compare(b, a));
     const pageSize = 8, pages = Math.max(1, Math.ceil(choices.length / pageSize)), safePage = Math.min(page, pages - 1);
     elements.push({ tag: "markdown", content: `**${provider}** · ${safePage + 1}/${pages}` });
-    elements.push(...choices.slice(safePage * pageSize, (safePage + 1) * pageSize).map((key) => button(key.slice(provider.length + 1), { action: "set_model", key }, key === currentKey)));
+    elements.push(...choices.slice(safePage * pageSize, (safePage + 1) * pageSize).map(id => {
+      const key = `${provider}/${id}`;
+      return button(id, { action: "set_model", key }, key === currentKey);
+    }));
     if (safePage > 0) elements.push(button(t.previous, { action: "models", provider, page: safePage - 1 }));
     if (safePage + 1 < pages) elements.push(button(t.next, { action: "models", provider, page: safePage + 1 }));
     elements.push(button(t.providers, { action: "providers" }));

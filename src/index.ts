@@ -11,7 +11,7 @@ import type { BotController } from "./controller.ts";
 import { registerSendTool } from "./push-tools.ts";
 import { deliverSend } from "./send.ts";
 import { servePush } from "./push-ipc.ts";
-import { requireHerdr } from "./herdr.ts";
+import { inHost, requireHost } from "./host.ts";
 import { missingBotPermissions, permissionInstructions, probeRegistrationDomain, PermissionPolicyError, type PermissionFailure, type RegisteredBot } from "./registration.ts";
 
 const GRANT_RECHECK_MS = 30_000;
@@ -24,10 +24,6 @@ function connectionLabel(state: string | undefined, t: ReturnType<typeof ui>) {
     case "reconnecting": return t.reconnecting;
     default: return t.stopped;
   }
-}
-
-function inHerdr(): boolean {
-  return process.env.HERDR_ENV === "1" && !!process.env.HERDR_PANE_ID;
 }
 
 /** Loading only registers commands, tools and hooks; no sockets, timers or auth. */
@@ -132,7 +128,7 @@ export default function larkBot(pi: ExtensionAPI): void {
     if (!due && controller?.status.active && started?.cwd === cwd) return;
     restoring = true;
     const task = (async () => {
-      if (!ctx.isProjectTrusted() || !inHerdr()) { stopPolling(ctx); return; }
+      if (!ctx.isProjectTrusted() || !inHost()) { stopPolling(ctx); return; }
       const config = await loadConfig(stateDir).catch((error) => {
         if (!missingPermissions) stopPolling(ctx);
         throw error;
@@ -152,7 +148,7 @@ export default function larkBot(pi: ExtensionAPI): void {
       // Only linked projects participate in owner election and takeover.
       if (statusCwd !== cwd) {
         stopPolling(ctx);
-        requireHerdr();
+        requireHost();
         statusCwd = cwd;
         statusTimer = setInterval(() => { void restore(ctx, cwd, stateDir).catch(() => {}); }, 1500);
         statusTimer.unref();
@@ -239,7 +235,7 @@ export default function larkBot(pi: ExtensionAPI): void {
         return '```json\n{"commands":{"sample":{"action":"example.pick"}}}\n```\n```ts\n' + source + '```';
       });
     });
-    if (ctx.mode !== "tui" || !ctx.isProjectTrusted() || !inHerdr() || shuttingDown) return;
+    if (ctx.mode !== "tui" || !ctx.isProjectTrusted() || !inHost() || shuttingDown) return;
     try {
       const cwd = await realpath(ctx.cwd);
       const stateDir = join(cwd, CONFIG_DIR_NAME, STATE_DIR_NAME);
@@ -283,7 +279,7 @@ export default function larkBot(pi: ExtensionAPI): void {
         return;
       }
       if (!ctx.isProjectTrusted()) { ctx.ui.notify(t.trust, "error"); return; }
-      if (!inHerdr()) { ctx.ui.notify(t.herdr, "error"); return; }
+      if (!inHost()) { ctx.ui.notify(t.hostRequired, "error"); return; }
       if (operation || shuttingDown) { if (!automatic) ctx.ui.notify(t.busy, "warning"); return; }
       operation = true;
       let afterLink: (() => Promise<void>) | undefined;
@@ -403,7 +399,7 @@ export default function larkBot(pi: ExtensionAPI): void {
             if (current.appId !== initial.appId || current.adminId !== initial.adminId) throw new Error(t.review);
             if (domain) current.domain ??= domain;
           });
-          const [{ LarkTransport }, { HerdrWorkers }, { BotController }] = await Promise.all([
+          const [{ LarkTransport }, { PaneWorkers }, { BotController }] = await Promise.all([
             import("./lark.ts"), import("./panes.ts"), import("./controller.ts"),
           ]);
           if (shuttingDown) { await stop(); return; }
@@ -414,7 +410,7 @@ export default function larkBot(pi: ExtensionAPI): void {
             // a new transport is created on every retry, so a per-instance throttle cannot deduplicate them.
             if (!startupFinished || Date.now() - lastErrorAt < 5000 || shuttingDown) return;
             lastErrorAt = Date.now();
-            // Only our sanitized transport and herdr errors may reach the UI.
+            // Only our sanitized transport and host errors may reach the UI.
             if (error instanceof UiError) { ctx.ui.notify(error.render(t).slice(0, 240), "error"); return; }
             const known = error instanceof DeliveryError || (error instanceof Error && /^Lark (API|HTTP|connection)/.test(error.message));
             ctx.ui.notify(known ? error.message.slice(0, 240) : t.operationFailed, "error");
@@ -424,7 +420,7 @@ export default function larkBot(pi: ExtensionAPI): void {
           });
           // Worker requests cannot change management settings.
           let served: BotController | undefined;
-          const workers = new HerdrWorkers({ cwd, stateDir, appId: config.appId, brand: config.brand,
+          const workers = new PaneWorkers({ cwd, stateDir, appId: config.appId, brand: config.brand,
             model: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
             locale: () => served?.locale,
             thinkingLevel: pi.getThinkingLevel(),

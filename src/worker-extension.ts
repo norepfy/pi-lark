@@ -40,7 +40,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   const token = process.env.PI_LARK_TOKEN;
   let socket: Socket | undefined, ctx: ExtensionContext | undefined, buffer = "";
   let stopping = false, forwardReply = false, outputOpen = false;
-  let running = false;
+  let running = false, privateInput = false;
   let textTimer: NodeJS.Timeout | undefined, queuedText: string | undefined;
   const requests = new Map<string, (response: WorkerResponse) => void>();
   const send = (message: object): void => {
@@ -55,6 +55,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (deliveryId) send({ type: "release", id: deliveryId,
       background: Array.from(jobs.values()).some(job => job.deliveryId === deliveryId) });
     deliveryId = undefined;
+    activeChatId = activeUserId = activeChatType = undefined;
   };
   const request = (payload: WorkerRequest<{ deliveryId: string }> | { action: "consume"; deliveryId: string }, signal?: AbortSignal): Promise<WorkerResponse> => new Promise((resolve) => {
     if (stopping || !socket || socket.destroyed || socket.writableEnded) {
@@ -291,7 +292,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (isOriginChat)
       throw new Error("Text replies are automatic on this turn. Answer directly, or send only an image/file to this chat (or send text to a different chat_id/open_id). Nothing sent.");
     signal?.throwIfAborted();
-    const source = forwardReply && deliveryId ? deliveryId : activeSource;
+    const source = deliveryId ?? activeSource;
     return request({ action: "send", ...message, ...(source && { deliveryId: source }) }, signal);
   });
   pi.on("session_start", (_event, eventCtx) => {
@@ -339,8 +340,8 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     socket.on("data", receive);
     socket.on("error", () => socket?.destroy()); socket.on("close", shutdown);
   });
-  // Pi appends nextTurn and before_agent_start context to the initial
-  // prompt batch. Only that batch, not later steering, inherits the trigger.
+  // Pi can append hidden context to the initial prompt. Visible inputs
+  // and registered jobs are separate sources even before the first reply.
   let initialLarkBatch = false;
   let openingJob: object | undefined;
   // Pi may continue a failed or truncated attempt without another input.
@@ -358,32 +359,29 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     // Pi emits inputs here when consumed, not when queued.
     if (event.message.role === "user" || event.message.role === "custom") {
       const direct = event.message.role === "custom" && event.message.customType === inputType;
-      if (!direct && event.message.role === "custom") {
-        if (initialLarkBatch && forwardReply) return;
-        if (openingJob && activeSource && !offers.has(event.message.details as object)) return;
-      }
+      if (!direct && event.message.role === "custom" && !event.message.display && !event.message.details &&
+          ((initialLarkBatch && forwardReply) || (openingJob && activeSource))) return;
       retire();
       if (event.message.role === "custom" && !direct) enterJob(event.message.details as object);
       if (event.message.role !== "custom" || event.message.details !== openingJob) openingJob = undefined;
       finishPending();
+      // Keep an unfinished delivery only for outbound revocation checks.
+      // In either arrival order, never auto-forward a mixed run.
+      if (direct || activeSource || (!forwardReply && !privateInput)) release();
       if (!direct) {
+        privateInput = true;
         initialLarkBatch = false;
         discardText();
         if (outputOpen) emit({ type: "done", text: t.takenOver });
       }
-      release();
       if (direct && event.message.role === "custom") {
         const details = event.message.details as { deliveryId?: string; chatId?: string; userId?: string; chatType?: "p2p" | "group" } | undefined;
         deliveryId = details?.deliveryId;
         activeChatId = details?.chatId;
         activeUserId = details?.userId;
         activeChatType = details?.chatType;
-      } else {
-        activeChatId = undefined;
-        activeUserId = undefined;
-        activeChatType = undefined;
       }
-      forwardReply = direct;
+      forwardReply = direct && !privateInput;
     }
     if (event.message.role === "assistant") {
       initialLarkBatch = false;
@@ -391,6 +389,11 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       pendingEnd = undefined;
       emit({ type: "text", text: "" });
     }
+  });
+  pi.on("context_with_system", ({ messages }) => {
+    if (!privateInput || !deliveryId || !activeChatId) return;
+    messages.push({ role: "system", timestamp: Date.now(),
+      content: `Mixed inputs: automatic Lark replies are off. Respect corrections and cancellations. If an answer is still due, use lark_send once to ${activeChatId} for the chat-safe answer only. Keep private input private. Check prior sends; never repeat an uncertain delivery.` });
   });
   pi.on("message_update", (event) => {
     if (event.message.role === "assistant") emit({ type: "text", text: textFrom(event.message) });
@@ -424,7 +427,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   pi.on("tool_execution_end", (event) => emit({ type: "progress", text: event.isError ? t.toolFailed(event.toolName) : t.toolFinished(event.toolName) }));
   pi.on("agent_start", () => { running = true; });
   pi.on("agent_settled", async (event) => {
-    running = false;
+    running = privateInput = false;
     retire();
     release();
     // A tool or retry can be aborted without another assistant message.

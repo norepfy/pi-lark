@@ -53,9 +53,22 @@ function breakPoint(part: string): number {
   return part.length;
 }
 
-/** Conservative UTF-8 payload bound, including room for card JSON overhead. */
-export function splitText(text: string, maxBytes = MAX_CARD_BYTES): string[] {
-  if (maxBytes < 4) throw new Error("maxBytes must be at least 4");
+/**
+ * Card markdown reads ![alt](target) as an uploaded image key; any other target
+ * (a local path or URL) rejects the whole card with 200570. Degrade those to text
+ * or a link, leaving fenced code untouched.
+ */
+export function cardMarkdown(text: string): string {
+  return text.split(/(```[\s\S]*?(?:```|$))/).map((part, index) => index % 2 ? part : part.replace(
+    /!\[([^\]\n]*)\]\(([^)\n]*)\)/g, (match, alt: string, inner: string) => {
+      const target = inner.trim().replace(/\s+"[^"]*"$/, "");
+      if (/^img_[\w-]+$/.test(target)) return match;
+      const label = alt.trim() || "Image";
+      return /^https?:\/\//i.test(target) ? `[${label}](${target})` : `🖼️ ${label} (${target})`;
+    })).join("");
+}
+
+function splitBytes(text: string, maxBytes = MAX_CARD_BYTES): string[] {
   const parts: string[] = [];
   let part = "", bytes = 0;
   for (const char of text) {
@@ -69,11 +82,16 @@ export function splitText(text: string, maxBytes = MAX_CARD_BYTES): string[] {
     part += char; bytes += size;
   }
   if (part) parts.push(part);
-  return parts;
+  // IM encodes the card as a JSON string inside a second JSON request.
+  // Leave 2 KB for the envelope, including IDs. Keep ordinary text intact.
+  return parts.flatMap(part => {
+    const encoded = JSON.stringify(JSON.stringify(cardMarkdown(part)));
+    return Buffer.byteLength(encoded) > 28_000 ? splitBytes(part, maxBytes / 2) : [part];
+  });
 }
 
 /** Count Markdown header/separator pairs, not pipes in data or fenced examples. */
-export function splitSendText(body: string): string[] {
+export function splitText(body: string): string[] {
   const lines = body.split("\n"), parts: string[] = [];
   let start = 0, tables = 0, fence = "";
   for (let i = 0; i < lines.length; i++) {
@@ -87,13 +105,13 @@ export function splitSendText(body: string): string[] {
     const cells = lines[i + 1].trim().replace(/^\||\|$/g, "").split("|");
     if (!cells.every(cell => /^:?-+:?$/.test(cell.trim()))) continue;
     if (++tables > 4) {
-      parts.push(...splitText(lines.slice(start, i).join("\n") + "\n"));
+      parts.push(...splitBytes(lines.slice(start, i).join("\n") + "\n"));
       start = i;
       tables = 1;
     }
     i++;
   }
-  return parts.concat(splitText(lines.slice(start).join("\n")));
+  return parts.concat(splitBytes(lines.slice(start).join("\n")));
 }
 
 export async function deliverSend(
@@ -115,7 +133,7 @@ export async function deliverSend(
   const mediaLabel = mediaKind === "image" ? "Image" : "File";
   let mediaSent = false;
   let textPartsSent = 0;
-  const parts = text !== undefined ? splitSendText(text) : [];
+  const parts = text !== undefined ? splitText(text) : [];
 
   try {
     if (path) {

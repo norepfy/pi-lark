@@ -13,10 +13,10 @@ import { noManagementRequest } from "./management.ts";
 import { checkSend } from "./send.ts";
 import type { BotConfig, ConversationWorker, ModelSpec, ThinkingChange, ThinkingState, Sender, WorkerEvent, WorkerFactory, WorkerRequest, WorkerResponse } from "./types.ts";
 
-import { closeSurface, createSurface, nameAgent } from "./herdr.ts";
+import { closeSurface, createSurface, nameAgent, paneEnvPrefix } from "./host.ts";
 
 const MAX_FRAME = 8 * 1024 * 1024;
-export interface HerdrWorkersOptions {
+export interface PaneWorkersOptions {
   cwd: string;
   stateDir?: string;
   appId: string;
@@ -76,7 +76,7 @@ export interface PaneSnapshot { userId: string; paneId?: string; sessionFile: st
 function sessionKey(appId: string, userId: string): string {
   return createHash("sha256").update(`${appId}\0${userId}`).digest("hex");
 }
-function sessionPath(options: HerdrWorkersOptions, userId: string): string {
+function sessionPath(options: PaneWorkersOptions, userId: string): string {
   return resolve(options.stateDir ?? join(options.cwd, ".pi", STATE_DIR_NAME), "sessions", `${sessionKey(options.appId, userId)}.jsonl`);
 }
 // Pi defers creating session files until a conversation starts. A selection
@@ -151,10 +151,10 @@ class PaneWorker implements ConversationWorker {
   private readonly sources = new Map<string, Pick<Sender, "userId" | "chatId">>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
   private readonly deliveries = new Map<string, { resolve: (ack: HandoffAck) => void; reject: (error: Error) => void }>();
-  constructor(private options: HerdrWorkersOptions, private userId: string) {
+  constructor(private options: PaneWorkersOptions, private userId: string) {
     this.sessionFile = sessionPath(options, userId);
   }
-  /** Pane and herdr agent name; reveals no user identifier. */
+  /** Pane and host agent name; reveals no user identifier. */
   get name(): string { return `lark-${sessionKey(this.options.appId, this.userId).slice(0, 10)}`; }
   snapshot(): PaneSnapshot { return { userId: this.userId, paneId: this.paneId, sessionFile: this.sessionFile, connected: this.isConnected() }; }
   isConnected(): boolean { return !this.closed && this.ready && !!this.socket && !this.socket.destroyed; }
@@ -165,7 +165,7 @@ class PaneWorker implements ConversationWorker {
     const runId = randomBytes(16).toString("hex"), token = randomBytes(32).toString("hex");
     let resolveReady!: () => void;
     const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; this.rejectReady = reject; });
-    // Start the deadline before any filesystem, herdr, or pi startup operation.
+    // Start the deadline before any filesystem, host, or pi startup operation.
     const timer = setTimeout(() => {
       this.rejectReady?.(new Error("Timed out waiting for pi worker startup"));
       void this.close();
@@ -173,7 +173,7 @@ class PaneWorker implements ConversationWorker {
     this.resources = this.prepareAndLaunch(runId, token, resolveReady);
     this.startTask = Promise.all([this.resources, ready]).then(() => {
       if (this.closed) throw new Error("Pi worker closed during startup");
-      // The worker can report ready before herdr acknowledges the launch.
+      // The worker can report ready before the host acknowledges the launch.
       if (this.paneId) void nameAgent(this.paneId, this.name, this.abort.signal).then((held) => { this.named = held; });
     }).catch(async (error) => { await this.close(); throw error; }).finally(() => {
       clearTimeout(timer); this.rejectReady = undefined;
@@ -219,10 +219,10 @@ class PaneWorker implements ConversationWorker {
     const level = saved?.thinkingLevel ?? this.options.thinkingLevel;
     if (level) args.push("--thinking", level);
     const launchFile = join(this.tempDir, "launch.json");
-    await writePrivateJson(launchFile, { cli: piCliPath(), args, cwd: this.options.cwd, env: childEnv });
+    await writePrivateJson(launchFile, { cli: piCliPath(), args, cwd: this.options.cwd, env: childEnv, paneEnvPrefix });
     this.checkOpen();
     // Pass the actual parent environment privately, preserving the new pane's
-    // own herdr identity in the launcher. Remote messages only use IPC.
+    // own identity in the launcher. Remote messages only use IPC.
     const launcher = fileURLToPath(new URL("./launch-worker.cjs", import.meta.url));
     this.paneId = await createSurface(this.name, [process.execPath, launcher, launchFile], this.abort.signal);
     this.checkOpen();
@@ -406,29 +406,29 @@ class PaneWorker implements ConversationWorker {
   }
 }
 
-export class HerdrWorkers implements WorkerFactory {
+export class PaneWorkers implements WorkerFactory {
   private entries = new Map<string, { worker: PaneWorker; promise: Promise<PaneWorker>; started: boolean }>();
   private closed = false;
   private closing?: Promise<void>;
-  constructor(private options: HerdrWorkersOptions) {
-    if (!options.cwd || !options.appId) throw new Error("HerdrWorkers requires cwd and appId");
+  constructor(private options: PaneWorkersOptions) {
+    if (!options.cwd || !options.appId) throw new Error("PaneWorkers requires cwd and appId");
   }
   list(): PaneSnapshot[] { return [...this.entries.values()].filter((entry) => !entry.started || entry.worker.isConnected()).map((entry) => entry.worker.snapshot()); }
   async thinking(userId: string, change?: ThinkingChange) {
     return (await this.open(userId)).thinking(change);
   }
   open(userId: string): Promise<PaneWorker> {
-    if (this.closed) return Promise.reject(new Error("HerdrWorkers is closed"));
+    if (this.closed) return Promise.reject(new Error("PaneWorkers is closed"));
     const old = this.entries.get(userId);
     if (old && (old.worker.isConnected() || !old.started)) return old.promise;
     const worker = new PaneWorker(this.options, userId);
     const entry = { worker, promise: undefined as unknown as Promise<PaneWorker>, started: false };
     entry.promise = Promise.resolve().then(async () => {
       await old?.worker.close();
-      if (this.closed) throw new Error("HerdrWorkers is closed");
+      if (this.closed) throw new Error("PaneWorkers is closed");
       await worker.start();
       entry.started = true;
-      if (this.closed) { await worker.close(); throw new Error("HerdrWorkers is closed"); }
+      if (this.closed) { await worker.close(); throw new Error("PaneWorkers is closed"); }
       return worker;
     }).catch(async (error) => {
       await worker.close();
@@ -455,7 +455,7 @@ export class HerdrWorkers implements WorkerFactory {
     return savedModel(sessionPath(this.options, userId));
   }
   async setModel(userId: string, model: ModelSpec): Promise<void> {
-    if (this.closed) throw new Error("HerdrWorkers is closed");
+    if (this.closed) throw new Error("PaneWorkers is closed");
     await this.closeEntry(userId);
     const path = sessionPath(this.options, userId);
     await ensureSession(path, this.options.cwd);

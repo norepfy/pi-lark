@@ -1,4 +1,4 @@
-// Executed inside a new herdr pane. No shell interpolation or remote text in argv.
+// Executed inside a new pane. No shell interpolation or remote text in argv.
 const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 let child;
@@ -9,10 +9,11 @@ try {
   try { config = JSON.parse(fs.readFileSync(handle, "utf8")); }
   finally { fs.closeSync(handle); }
   fs.unlinkSync(path); // one-use private environment handoff, never retain model API keys
-  const env = { ...config.env };
-  // The pane's own herdr identity, not the controller's, so herdr attributes the worker to this pane.
-  for (const key of Object.keys(env)) if (key.startsWith("HERDR_")) delete env[key];
-  for (const [key, value] of Object.entries(process.env)) if (key.startsWith("HERDR_")) env[key] = value;
+  const { env, paneEnvPrefix } = config;
+  if (!paneEnvPrefix) throw new Error("Missing host environment prefix.");
+  // Keep only the new pane's host identity, never the controller's.
+  for (const key of Object.keys(env)) if (key.startsWith(paneEnvPrefix)) delete env[key];
+  for (const [key, value] of Object.entries(process.env)) if (key.startsWith(paneEnvPrefix)) env[key] = value;
   child = spawn(process.execPath, [config.cli, ...config.args], { cwd: config.cwd, env, stdio: "inherit" });
   let force;
   for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"]) {

@@ -1,3 +1,4 @@
+import { cardMarkdown } from "./send.ts";
 import { ui, UiError } from "./i18n.ts";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -792,19 +793,4 @@ function card(text: string, element_id?: string): object {
     schema: "2.0", config: { width_mode: "fill", streaming_mode: element_id ? true : undefined },
     body: { elements: [{ tag: "markdown", element_id, content: cardMarkdown(text) }] },
   };
-}
-
-/**
- * Card markdown reads ![alt](target) as an uploaded image key; any other target
- * (a local path or URL) rejects the whole card with 200570. Degrade those to text
- * or a link, leaving fenced code untouched.
- */
-export function cardMarkdown(text: string): string {
-  return text.split(/(```[\s\S]*?(?:```|$))/).map((part, index) => index % 2 ? part : part.replace(
-    /!\[([^\]\n]*)\]\(([^)\n]*)\)/g, (match, alt: string, inner: string) => {
-      const target = inner.trim().replace(/\s+"[^"]*"$/, "");
-      if (/^img_[\w-]+$/.test(target)) return match;
-      const label = alt.trim() || "Image";
-      return /^https?:\/\//i.test(target) ? `[${label}](${target})` : `🖼️ ${label} (${target})`;
-    })).join("");
 }

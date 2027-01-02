@@ -9,9 +9,14 @@ const execFileAsync = promisify(execFile);
 const options = { encoding: "utf8" as const, timeout: 10_000 };
 const bin = () => process.env.HERDR_BIN_PATH || "herdr";
 
-export function requireHerdr(): void {
-  if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) {
-    throw new UiError(t => t.herdrRequired);
+export const paneEnvPrefix = "HERDR_";
+export function inHost(): boolean {
+  return process.env.HERDR_ENV === "1" && !!process.env.HERDR_PANE_ID;
+}
+
+export function requireHost(): void {
+  if (!inHost()) {
+    throw new UiError(t => t.hostRequired);
   }
   try { execFileSync(bin(), ["--version"], { ...options, timeout: 5000 }); }
   catch { throw new UiError(t => t.installHerdr); }
@@ -74,7 +79,7 @@ async function waitForShell(pane: string, signal?: AbortSignal): Promise<void> {
 
 /** Open a dedicated background tab and run literal argv in its root pane's shell. */
 export async function createSurface(name: string, command: string[], signal?: AbortSignal): Promise<string> {
-  requireHerdr();
+  requireHost();
   const opening = creationQueue.then(() => openTab(name, signal));
   creationQueue = opening.catch(() => {});
   const pane = await opening;
